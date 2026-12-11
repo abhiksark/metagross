@@ -1176,6 +1176,9 @@ def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
             "script": script,
             "exit_status": target_exit_status,
         }
+        # A signal can still kill the interpreter after the atexit marker.
+        if os.WIFSIGNALED(status):
+            summary["complete"] = False
         if cfg.show_stats:
             capture = summary["capture"]
             print(

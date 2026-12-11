@@ -575,10 +575,11 @@ reports `complete`.
 that is still running when the target exits or is killed never appears.
 
 **Abnormal exit**: If the script is killed by a signal or leaves through
-`os._exit`, Metagross cannot confirm that its last profile records arrived.
-The capture is marked incomplete and the calls not yet printed, about the last
-100 ms, are `<unknown>`. An exception, `sys.exit`, or Ctrl-C ends the script
-normally.
+`os._exit`, the capture is incomplete. Even with `--no-attribution`, the
+runner sends startup and shutdown markers without installing a profiling hook.
+When the shutdown marker is missing, calls still waiting for attribution
+(about the last 100 ms) are `<unknown>`. An exception, `sys.exit`, or
+Ctrl-C normally allows the interpreter to send the shutdown marker.
 
 **No device or context**: Events do not record which GPU or CUDA context a call
 used, so multi-GPU activity is not separated.

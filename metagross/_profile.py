@@ -350,8 +350,7 @@ class RecordReader:
         self.revealed_drops = 0
         self.hook_replacements = 0
         # Records dropped after the last one that arrived leave no seq hole
-        # to find. The target writes END when it exits normally, so a stream
-        # that began but has no END is missing its tail.
+        # to find. Every target writes END when it exits normally.
         self._ended = False
         self.ended_early = False
         # A gap revealed on a record with no ts_ns of its own (FRAME_DEF,
@@ -508,11 +507,11 @@ class RecordReader:
     def end_of_stream(self) -> list:
         """Flush once no more bytes will come.
 
-        A stream that started but never reached END was cut short: the
-        target was killed, or its last records were dropped on a full pipe.
+        The target can die before its first HELLO. Even an empty stream
+        is incomplete without END.
         Either way nothing after the last record received can be trusted.
         """
-        if self._expected is not None and not self._ended:
+        if not self._ended:
             self._ended = True  # count it once
             self.ended_early = True
             self.lost_records += 1
@@ -811,14 +810,13 @@ def report_span() -> None:
 
 
 def install(write_fd: int, project_root: str,
-            drops_fd: int | None = None) -> None:
+            drops_fd: int | None = None, *, attribution: bool = True) -> None:
+    """Mark target startup and shutdown, optionally tracking project frames."""
     global _current_emitter, _spans_used
     _spans_used = False
-    local = threading.local()
-    classifier = _ProjectClassifier(project_root)
-
+    target_pid = os.getpid()
     try:
-        os.write(write_fd, encode_hello(os.getpid(), time.monotonic_ns()))
+        os.write(write_fd, encode_hello(target_pid, time.monotonic_ns()))
     except OSError:
         pass  # broken trace pipe must never kill the target
 
@@ -829,8 +827,29 @@ def install(write_fd: int, project_root: str,
     owned = [(fd, _fd_identity(fd)) for fd in (write_fd, drops_fd)
              if fd is not None]
 
-    def still_ours() -> bool:
-        return all(_fd_identity(fd) == identity for fd, identity in owned)
+    def close_in_forked_child() -> None:
+        # A worker holding the pipe open would delay EOF for its parent.
+        if not all(_fd_identity(fd) == identity for fd, identity in owned):
+            return
+        for fd, _ in owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    if not attribution:
+        writer = _DropCountWriter(write_fd)
+
+        def mark_exit():
+            if os.getpid() == target_pid:
+                writer.write(encode_end(time.monotonic_ns()))
+
+        os.register_at_fork(after_in_child=close_in_forked_child)
+        atexit.register(mark_exit)
+        return
+
+    local = threading.local()
+    classifier = _ProjectClassifier(project_root)
 
     def stop_profiling() -> None:
         # The trace channel is gone: stop paying for the hook. Each thread
@@ -902,16 +921,8 @@ def install(write_fd: int, project_root: str,
         _current_emitter = None  # first: `audit` must not write from here
         sys.setprofile(None)
         threading.setprofile(None)
-        # A long-lived non-exec worker holding the write end open would
-        # otherwise delay the parent's EOF until the final-drain deadline.
-        # Close the numbers only while they are still the tracer's files.
-        if writer.closed or not still_ours():
-            return
-        for fd, _identity in owned:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        if not writer.closed:
+            close_in_forked_child()
 
     os.register_at_fork(after_in_child=_disable_in_forked_child)
 

@@ -19,6 +19,8 @@ User-visible changes to Metagross. Versions follow `metagross.__version__`.
   script's exit status.
 - Profile capture and dashboard startup support file descriptors above
   1023. A profile reader error marks the capture incomplete.
+- Captures ending in signal death or `os._exit` are marked incomplete
+  even with `--no-attribution`. Normal exit codes are preserved.
 
 - Python 3.14 is tested. The unit suite now also passes inside a container
   and runs the tracing loop itself, with a real script and a fake ring

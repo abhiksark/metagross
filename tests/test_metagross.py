@@ -2346,16 +2346,15 @@ class ProfileReaderTest(unittest.TestCase):
         self.assertEqual(reader.lost_records(), 1)
         os.close(r)
 
-    def test_a_stream_that_never_started_is_not_cut_short(self):
-        # --no-attribution installs no hook, so the pipe carries nothing.
+    def test_an_empty_stream_is_missing_the_shutdown_marker(self):
         r, w = os.pipe()
         os.set_blocking(r, True)
         reader = _profile.ProfileReader(r)
         reader.start()
         os.close(w)
-        self.assertEqual(reader.drain_to_eof(time.monotonic() + 2.0), [])
-        self.assertFalse(reader.ended_early())
-        self.assertEqual(reader.lost_records(), 0)
+        self.assertEqual(reader.drain_to_eof(time.monotonic() + 2.0), [("gap", None)])
+        self.assertTrue(reader.ended_early())
+        self.assertEqual(reader.lost_records(), 1)
         os.close(r)
 
     def test_lost_records_passthrough(self):
@@ -4697,8 +4696,9 @@ class EventLoopTest(unittest.TestCase):
 
         _FakeBPF.on_poll = staticmethod(on_poll)
 
-    def _run(self):
+    def _run(self, *, python_attribution=True):
         cfg = Config(script=self.script, project_root=self.project,
+                     python_attribution=python_attribution,
                      json_output=True, output_path=self.trace,
                      summary_output_path=self.summary, show_stats=True)
         me = Credentials(os.getuid(), os.getgid(), "tester", self.project)
@@ -4907,7 +4907,51 @@ class EventLoopTest(unittest.TestCase):
         status, _, summary, _ = self._run()
         self.assertEqual(status, 143)
         self.assertEqual(summary["target"]["exit_status"], 143)
+        self.assertFalse(summary["complete"])
         self.assertIs(signal.getsignal(signal.SIGTERM), before)
+
+    def test_no_attribution_distinguishes_normal_and_abrupt_exit(self):
+        for exit_code, complete in [
+            ("raise SystemExit(143)", True),
+            ("os.kill(os.getpid(), signal.SIGTERM)", False),
+            ("os._exit(143)", False),
+        ]:
+            with self.subTest(exit_code=exit_code):
+                with open(self.script, "w", encoding="utf-8") as stream:
+                    stream.write("import os, signal, sys\n"
+                                 "assert sys.getprofile() is None\n"
+                                 f"{exit_code}\n")
+                status, _, summary, _ = self._run(python_attribution=False)
+                self.assertEqual(status, 143)
+                self.assertIs(summary["complete"], complete)
+                self.assertEqual(summary["capture"]["lost_profile_records"],
+                                 0 if complete else 1)
+
+    def test_forked_worker_cannot_confirm_the_parents_shutdown(self):
+        with open(self.script, "w", encoding="utf-8") as stream:
+            stream.write("import os\n"
+                         "worker = os.fork()\n"
+                         "if worker == 0:\n"
+                         "    raise SystemExit(0)\n"
+                         "os.waitpid(worker, 0)\n"
+                         "os._exit(0)\n")
+        status, _, summary, _ = self._run(python_attribution=False)
+        self.assertEqual(status, 0)
+        self.assertFalse(summary["complete"])
+
+    def test_signal_after_the_shutdown_marker_is_still_abnormal(self):
+        # The interpreter can receive a signal while finalizing after atexit.
+        with open(self.script, "w", encoding="utf-8") as stream:
+            stream.write("import os, signal\n"
+                         "class Stop:\n"
+                         "    def __del__(self, kill=os.kill, pid=os.getpid(), "
+                         "signum=signal.SIGTERM):\n"
+                         "        kill(pid, signum)\n"
+                         "stop = Stop()\n")
+        status, _, summary, _ = self._run(python_attribution=False)
+        self.assertEqual(status, 143)
+        self.assertEqual(summary["capture"]["lost_profile_records"], 0)
+        self.assertFalse(summary["complete"])
 
     def test_reader_failure_before_hello_marks_capture_incomplete(self):
         read = os.read

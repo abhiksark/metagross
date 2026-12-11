@@ -14,8 +14,8 @@ def _move_out_of_reach(fd: int) -> int:
     """Move a tracer descriptor to a high number, closed across exec.
 
     A script that closes the descriptors it inherited and then opens files
-    is handed the lowest free numbers. Up here, the tracer's number is not
-    one of them, so profile records cannot end up in the script's files.
+    is handed the lowest free numbers. High numbers reduce reuse. The writer
+    still checks the destination of every record.
     """
     soft_limit = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
     if soft_limit == resource.RLIM_INFINITY:
@@ -38,8 +38,7 @@ def main() -> None:
     os.environ.pop("METAGROSS_DASHBOARD_TOKEN", None)
     sys.argv = [script, *sys.argv[6:]]
     sys.path[0] = os.path.dirname(script)
-    if attribution == "1":
-        _profile.install(profile_fd, project_root, drops_fd)
+    _profile.install(profile_fd, project_root, drops_fd, attribution=attribution == "1")
     with open(script, "rb") as source:
         code = compile(source.read(), script, "exec")
     target = types.ModuleType("__main__")
