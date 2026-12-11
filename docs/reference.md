@@ -346,6 +346,8 @@ The `apis` array identifies rows by `api`; `top_functions` identifies rows by
 `function`, `file`, and `line`; `top_kernels` identifies rows by `kernel`;
 `top_spans` identifies rows by `span`, mirroring `top_kernels`, and is
 populated only from events attributed to a `metagross.span()` region.
+After 4,096 distinct span names, calls in a span with a new name are counted
+together in a row whose `span` is `<other>`.
 Every aggregate row contains `count`, `errors`, `total_duration_ns`,
 `max_duration_ns`, and `successful_bytes`. Function, kernel, and span lists
 retain the top 20 groups ordered by count, then total duration, then
@@ -858,6 +860,10 @@ spinning, then carries on and drops profile records until the tracer reads
 again; the capture is marked incomplete. It does not wait again for 30
 seconds, so a tracer that is slow but alive costs the script at most one
 second in that time.
+
+The tracer's summary keeps separate totals for at most 4,096 distinct span
+names. Calls in a span named after that are still counted, together, as
+`<other>`; this does not make the capture incomplete.
 
 The dashboard server closes a connection that is silent for 10 seconds and
 serves at most 32 connections at once; further clients are disconnected. This

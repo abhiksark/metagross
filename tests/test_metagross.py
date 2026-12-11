@@ -287,6 +287,33 @@ class CaptureStatsTest(unittest.TestCase):
         self.assertEqual(snapshot["top_spans"][0]["span"], "forward")
         self.assertEqual(snapshot["top_spans"][0]["count"], 2)
 
+    def test_span_names_past_the_limit_are_counted_together(self):
+        joiner = _events.Joiner()
+        stats = _events.CaptureStats()
+        frame = _events.FrameInfo("step", "/p/train.py", 10)
+
+        def observe(span):
+            stats.observe(joiner.enrich(_events.AttributedEvent(
+                _raw(15, args=(0x77,), dur=10), _bpf.API_BY_ID[15], frame,
+                span=span)))
+
+        for index in range(4096):
+            observe(f"step-{index}")
+        observe("step-4095")  # the last name within the limit keeps its row
+        observe("step-4096")
+        observe("step-4096")
+        observe("step-4097")
+        snapshot = stats.snapshot(
+            lost_events=0,
+            dropped_nested_calls=0,
+            observed_outstanding_bytes=0,
+            render_failed=False,
+        )
+        counts = {row["span"]: row["count"] for row in snapshot["top_spans"]}
+        self.assertEqual(counts.get("<other>"), 3)
+        self.assertEqual(counts.get("step-4095"), 2)
+        self.assertNotIn("step-4096", counts)
+
     def test_loss_or_render_failure_marks_snapshot_incomplete(self):
         stats = _events.CaptureStats()
         snapshot = stats.snapshot(
@@ -4594,14 +4621,72 @@ class EventLoopTest(unittest.TestCase):
         self.assertIn("errors=1 lost=3", stderr)
 
     def test_ctrl_c_reaches_the_script_and_the_capture_still_ends(self):
-        def interrupt(_bpf):
-            raise KeyboardInterrupt
-
-        self._once_in_work(interrupt)
+        before = signal.getsignal(signal.SIGINT)
+        self._once_in_work(lambda _bpf: os.kill(os.getpid(), signal.SIGINT))
         status, _, summary, _ = self._run()
         self.assertEqual(status, 130)
         self.assertEqual(summary["target"]["exit_status"], 130)
         self.assertFalse(os.path.exists(os.path.join(self.project, "finished")))
+        self.assertIs(signal.getsignal(signal.SIGINT), before)
+
+    def test_ctrl_c_while_profile_records_are_applied_keeps_attribution(self):
+        # The script survives Ctrl-C and makes its next call from second().
+        with open(self.script, "w", encoding="utf-8") as stream:
+            stream.write(
+                "import pathlib, signal, time\n"
+                "here = pathlib.Path(__file__).parent\n"
+                "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+                "def first():\n"
+                "    (here / 'in-first').touch()\n"
+                "    for _ in range(1000):\n"
+                "        if (here / 'go').exists():\n"
+                "            break\n"
+                "        time.sleep(0.01)\n"
+                "def second():\n"
+                "    (here / 'in-second').touch()\n"
+                "    for _ in range(1000):\n"
+                "        if (here / 'called').exists():\n"
+                "            break\n"
+                "        time.sleep(0.01)\n"
+                "first()\n"
+                "second()\n")
+        in_second = os.path.join(self.project, "in-second")
+        step = ["wait for first()"]
+
+        def on_poll(bpf):
+            if (step[0] == "wait for first()" and os.path.exists(
+                    os.path.join(self.project, "in-first"))):
+                # Read nothing while first() returns and second() begins, so
+                # both records are applied in one batch.
+                open(os.path.join(self.project, "go"), "w").close()
+                deadline = time.monotonic() + 10
+                while (not os.path.exists(in_second)
+                       and time.monotonic() < deadline):
+                    time.sleep(0.01)
+                time.sleep(0.1)  # the reader thread takes them off the pipe
+                step[0] = "interrupt"
+            elif step[0] == "interrupted":
+                step[0] = "call made"
+                bpf.emit(16)
+                open(os.path.join(self.project, "called"), "w").close()
+
+        _FakeBPF.on_poll = staticmethod(on_poll)
+        apply_record = _events.Joiner.on_profile_record
+
+        def interrupted_apply(joiner, record):
+            if (step[0] == "interrupt" and record[0] == "frame"
+                    and record[1] == _profile.RETURN and record[4] == "first"):
+                step[0] = "interrupted"
+                signal.raise_signal(signal.SIGINT)
+            apply_record(joiner, record)
+
+        with mock.patch.object(_events.Joiner, "on_profile_record",
+                               interrupted_apply):
+            status, rows, summary, _ = self._run()
+        self.assertEqual(step[0], "call made")
+        self.assertEqual([row["function"] for row in rows], ["second"])
+        self.assertTrue(summary["complete"])
+        self.assertEqual(status, 0)
 
     def test_sigterm_reaches_the_script_and_the_capture_still_ends(self):
         before = signal.getsignal(signal.SIGTERM)

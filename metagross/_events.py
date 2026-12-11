@@ -511,6 +511,11 @@ class _Aggregate:
         }
 
 
+# The same limit and overflow row as the viewer's span table.
+_MAX_SPANS = 4096
+_OTHER_SPANS = "<other>"
+
+
 class CaptureStats:
     """Aggregate enriched events without changing event rendering."""
 
@@ -555,7 +560,11 @@ class CaptureStats:
         if event.kernel is not None and not event.kernel.startswith("kernel@"):
             self._kernel.setdefault(event.kernel, _Aggregate()).observe(event)
         if event.span is not None:
-            self._span.setdefault(event.span, _Aggregate()).observe(event)
+            # The script chooses span names and may make one per step.
+            span = event.span
+            if span not in self._span and len(self._span) >= _MAX_SPANS:
+                span = _OTHER_SPANS
+            self._span.setdefault(span, _Aggregate()).observe(event)
 
     @staticmethod
     def _top_rows(groups: dict, field_names: tuple[str, ...]) -> list[dict]:

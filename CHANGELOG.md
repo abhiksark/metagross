@@ -74,6 +74,15 @@ User-visible changes to Metagross. Versions follow `metagross.__version__`.
 - Fix: a browser that closes its connection no longer makes the dashboard
   print a traceback, and viewer option errors no longer name internal
   functions.
+- Fix: Ctrl-C can no longer make later calls carry a stale function in a
+  capture reported complete. It could when the script kept running after the
+  interrupt and the tracer was applying profile records as it arrived.
+- Fix: the browser dashboard no longer stops answering after reading an event
+  whose timestamp is outside the representable date range; the event is left
+  off the timeline.
+- Fix: the tracer's summary keeps separate totals for at most 4,096 span
+  names instead of growing with every new name. Calls in later spans are
+  counted together as `<other>` in `top_spans`.
 
 ## 0.1.1 (2026-10-02)
 

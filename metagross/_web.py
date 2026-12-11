@@ -1405,11 +1405,13 @@ def _timestamp_ns(timestamp: str) -> int | None:
         value = value[:-1] + "+00:00"
     try:
         parsed = datetime.datetime.fromisoformat(value)
-    except ValueError:
+        if parsed.tzinfo is None:
+            return None
+        # Overflows when the offset moves the instant before year 1 or
+        # after year 9999.
+        utc = parsed.astimezone(datetime.timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        return None
-    utc = parsed.astimezone(datetime.timezone.utc)
     epoch = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
     delta = utc - epoch
     return (
