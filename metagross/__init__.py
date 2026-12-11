@@ -768,6 +768,64 @@ def run_live(cfg: Config) -> int:
         _stop_dashboard(dashboard)
 
 
+def _cancel_start(pid):
+    """Reap a blocked target before closing its release barrier."""
+    with contextlib.suppress(OSError):
+        os.kill(pid, signal.SIGKILL)
+    with contextlib.suppress(OSError):
+        os.waitpid(pid, 0)
+
+
+def _fork_target(cfg, script, creds, startup):
+    """Fork the waiting target and register each resource as it opens."""
+    import socket
+
+    with contextlib.ExitStack() as child_ends:
+        profile_r, profile_w = os.pipe()
+        startup.callback(os.close, profile_r)
+        child_ends.callback(os.close, profile_w)
+        barrier, child_barrier = socket.socketpair()
+        startup.enter_context(barrier)
+        child_ends.enter_context(child_barrier)
+        drops_fd = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
+        startup.callback(os.close, drops_fd)
+        # A larger pipe reduces the chance of dropped profile records.
+        with contextlib.suppress(OSError):
+            fcntl.fcntl(profile_r, fcntl.F_SETPIPE_SZ, 1 << 20)
+
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.close(profile_r)
+                barrier.close()
+                _child_main(
+                    script,
+                    cfg.script_args,
+                    creds,
+                    child_barrier,
+                    profile_w,
+                    drops_fd,
+                    cfg.project_root,
+                    cfg.python_attribution,
+                )
+            except BaseException:
+                traceback.print_exc()
+            finally:
+                _exit_flushed(1)
+        startup.callback(_cancel_start, pid)
+    return pid, barrier, profile_r, drops_fd
+
+
+def _detach_probes(b) -> bool:
+    """Report detach errors without interrupting the remaining cleanup."""
+    try:
+        b.cleanup()
+    except Exception as exc:
+        print(f"metagross: probe cleanup failed: {exc}", file=sys.stderr)
+        return False
+    return True
+
+
 def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
            stop_requests=None) -> int:
     """Attach probes, run the target, and return its exit status.
@@ -776,7 +834,7 @@ def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
     """
     publisher = None
 
-    # 2. Validate the target, resolve libcuda, and load bcc (lazily, since
+    # Validate the target, resolve libcuda, and load bcc (lazily, since
     # it is a privileged/optional dependency unneeded by unprivileged paths).
     from metagross import _bpf
 
@@ -789,239 +847,12 @@ def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
             f"bcc (BPF Compiler Collection) not available; install python3-bpfcc: {exc}"
         ) from None
 
-    # 3. Validate and open both outputs. They are emptied in step 8, so a
-    # start that fails before then leaves an earlier capture intact.
-    wall_minus_mono_ns = time.time_ns() - time.monotonic_ns()
-    stream, summary_stream = _open_output_streams(
-        cfg.output_path, cfg.summary_output_path, uid, gid, script=script
-    )
-
-    # 4. A profile pipe and a two-way startup barrier.
-    import socket
-
-    profile_r, profile_w = os.pipe()
-    barrier, child_barrier = socket.socketpair()
-    # The target adds to this counter for every profile record it drops; a
-    # dropped record is otherwise invisible until a later one arrives.
-    drops_fd = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
-    # Raise the profile pipe's capacity beyond the default 64KiB to
-    # mitigate its throughput cap; a failed bump is fine.
-    try:
-        fcntl.fcntl(profile_r, fcntl.F_SETPIPE_SZ, 1 << 20)
-    except OSError:
-        pass
-
-    # 5. Fork the target. The child drops privileges and blocks on the
-    # barrier until the parent has attached its probes.
-    pid = os.fork()
-    if pid == 0:
-        os.close(profile_r)
-        barrier.close()
-        try:
-            _child_main(
-                script,
-                cfg.script_args,
-                creds,
-                child_barrier,
-                profile_w,
-                drops_fd,
-                cfg.project_root,
-                cfg.python_attribution,
-            )
-        except BaseException:
-            traceback.print_exc()
-        finally:
-            _exit_flushed(1)
-    os.close(profile_w)
-    child_barrier.close()
-    os.set_blocking(profile_r, True)
-
-    b = None
-
-    def _cleanup_before_release() -> None:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
-        try:
-            os.waitpid(pid, 0)
-        except (ChildProcessError, OSError):
-            pass
-        barrier.close()
-        for fd in (profile_r, drops_fd):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        if b is not None:
-            try:
-                b.cleanup()
-            except BaseException:
-                pass
-        if publisher is not None:
-            publisher.close()
-        if summary_stream is not None:
-            try:
-                summary_stream.close()
-            except BaseException:
-                pass
-        if stream is not sys.stderr:
-            try:
-                stream.close()
-            except BaseException:
-                pass
-
-    # 6. Attach probes filtered to the child's exact TGID.
-    from metagross import _events, _profile
-
-    try:
-        selected_apis = _bpf.select_apis(cfg.trace_families)
-        b = BPF(text=_bpf.build_source(pid, selected_apis))
-        resolver = _bpf.dlsym_resolver(lib_path)
-        attachments = _bpf.resolve_attachments(selected_apis, resolver)
-        if not attachments:
-            raise MetagrossError("no symbols found for selected trace families")
-        for att in attachments:
-            b.attach_uprobe(
-                name=lib_path, sym=att.symbol, fn_name=f"enter_{att.api.base}", pid=pid
-            )
-            b.attach_uretprobe(
-                name=lib_path, sym=att.symbol, fn_name=f"exit_{att.api.base}", pid=pid
-            )
-    except BaseException as exc:
-        _cleanup_before_release()
-        if isinstance(exc, KeyboardInterrupt):
-            raise
-        raise MetagrossError(f"failed to attach probes: {exc}") from exc
-
-    if dashboard_port is not None:
-        from metagross import _publish
-
-        try:
-            # The receiver must be the invoking user's (or root's), before
-            # the token or any event is sent to it.
-            _publish.require_own_receiver(dashboard_port, {0, uid})
-            publisher = _publish.DashboardPublisher(
-                dashboard_port,
-                dashboard_token,
-                os.path.basename(script),
-            )
-            publisher.start()
-        except BaseException as exc:
-            _cleanup_before_release()
-            if isinstance(exc, KeyboardInterrupt):
-                raise
-            raise MetagrossError(f"cannot start dashboard delivery: {exc}") from exc
-
-    # 7. Construct capture machinery: joiner/renderer/stats, the ring-buffer
-    # callback, and the profile reader. All of this must be ready before
-    # the barrier is released, and any failure here must tear down cleanly
-    # with the target still blocked, never stalled unkilled on the barrier.
-    try:
-        joiner = _events.Joiner()
-        renderer = _events.Renderer(stream, cfg.json_output, wall_minus_mono_ns, pid)
-        stats = (
-            _events.CaptureStats()
-            if cfg.show_stats or summary_stream is not None or publisher is not None
-            else None
-        )
-        render_broken = False
-        trace_failed = False
-        publisher_error_reported = False
-
-        def _report_publisher_error(message: str | None = None) -> None:
-            nonlocal publisher_error_reported
-            if publisher is None or publisher_error_reported:
-                return
-            error = message if message is not None else publisher.pop_error()
-            if error is not None:
-                print(f"metagross: {error}", file=sys.stderr)
-                publisher_error_reported = True
-
-        def _emit_all(events):
-            nonlocal render_broken
-            emitted = False
-            for event in events:
-                enriched = joiner.enrich(event)
-                if stats is not None:
-                    stats.observe(enriched)
-                if publisher is not None:
-                    try:
-                        publisher.offer(
-                            _events.event_record(enriched, wall_minus_mono_ns, pid)
-                        )
-                    except Exception as exc:
-                        publisher.drop_event(
-                            "dashboard event normalization failed: "
-                            f"{type(exc).__name__}"
-                        )
-                    _report_publisher_error()
-                if render_broken:
-                    continue
-                try:
-                    renderer.emit(enriched)
-                    emitted = True
-                except MetagrossError as exc:
-                    print(f"metagross: {exc}", file=sys.stderr)
-                    render_broken = True
-            if emitted and not render_broken:
-                try:
-                    renderer.flush()
-                except MetagrossError as exc:
-                    print(f"metagross: {exc}", file=sys.stderr)
-                    render_broken = True
-
-        def _on_ring_event(_ctx, data, size):
-            joiner.on_gpu_event(_bpf.decode_event(ct.string_at(data, size)))
-
-        b["events"].open_ring_buffer(_on_ring_event)
-        profile_reader = _profile.ProfileReader(profile_r, drops_fd=drops_fd)
-    except BaseException as exc:
-        _cleanup_before_release()
-        if isinstance(exc, KeyboardInterrupt):
-            raise
-        raise MetagrossError(f"failed to open ring buffer: {exc}") from exc
-
-    # 8. Preserve previous captures until the child confirms it is waiting.
-    # On failure, reap it before closing the barrier so it cannot run.
-    try:
-        barrier.sendall(b"\x01")
-        if barrier.recv(1) != b"\x01":
-            raise BrokenPipeError
-    except BaseException as exc:
-        if publisher is not None:
-            publisher.abort("target exited before tracing began")
-        _cleanup_before_release()
-        if not isinstance(exc, OSError):
-            raise
-        raise MetagrossError("target exited before tracing began") from None
-    try:
-        profile_reader.start()
-    except BaseException as exc:
-        if publisher is not None:
-            publisher.abort("cannot start profile reader")
-        _cleanup_before_release()
-        if not isinstance(exc, Exception):
-            raise
-        raise MetagrossError(f"cannot start profile reader: {exc}") from exc
-    try:
-        _truncate_outputs(stream, summary_stream)
-    except BaseException as exc:
-        if publisher is not None:
-            publisher.abort("cannot prepare output files")
-        _cleanup_before_release()
-        if not isinstance(exc, Exception):
-            raise
-        raise MetagrossError(f"cannot prepare output files: {exc}") from None
-    # 9. Event loop: drain GPU events and profiling records, attribute,
-    # render, and watch for the child's exit.
     status = None
     reaped = False
     lost = 0
     dropped = 0
     lost_profile = 0
     libcuda_mismatch = False
-    libcuda_check_due = time.monotonic() + _LIBCUDA_CHECK_INTERVAL_S
 
     def _forward_sigterm(_signum, _frame):
         # Like Ctrl-C: the script decides how to stop, and its exit ends the
@@ -1039,15 +870,181 @@ def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
         # foreground group. A signal sent to the controller needs relaying.
         info = signal.sigtimedwait({signal.SIGINT}, timeout)
         if info is not None and not reaped:
-            with contextlib.suppress(ProcessLookupError):
+            with contextlib.suppress(OSError):
                 if info.si_pid or os.getpgid(pid) != os.getpgrp():
                     os.kill(pid, signal.SIGINT)
 
-    previous_sigterm = signal.signal(signal.SIGTERM, _forward_sigterm)
-    # Consume SIGINT between batches so it cannot interrupt attribution.
-    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    def _wait_untraced():
+        nonlocal status, reaped
+        while not reaped:
+            _relay_interrupt(0.05)
+            wpid, status = os.waitpid(pid, os.WNOHANG)
+            reaped = wpid == pid
+        _relay_interrupt()
+
+    def _close_profile(fd):
+        nonlocal trace_failed
+        try:
+            os.close(fd)
+        except OSError as exc:
+            trace_failed = True
+            print(f"metagross: profile cleanup failed: {exc}", file=sys.stderr)
+
+    wall_minus_mono_ns = time.time_ns() - time.monotonic_ns()
+    with contextlib.ExitStack() as startup:
+        stream, summary_stream = _open_output_streams(
+            cfg.output_path, cfg.summary_output_path, uid, gid, script=script
+        )
+        if stream is not sys.stderr:
+            startup.enter_context(stream)
+        if summary_stream is not None:
+            startup.enter_context(summary_stream)
+        try:
+            pid, barrier, profile_r, drops_fd = _fork_target(
+                cfg, script, creds, startup)
+        except OSError as exc:
+            raise MetagrossError(f"cannot start target: {exc}") from exc
+
+        # Attach probes filtered to the child's exact TGID.
+        from metagross import _events, _profile
+
+        try:
+            selected_apis = _bpf.select_apis(cfg.trace_families)
+            b = BPF(text=_bpf.build_source(pid, selected_apis))
+            startup.callback(_detach_probes, b)
+            resolver = _bpf.dlsym_resolver(lib_path)
+            attachments = _bpf.resolve_attachments(selected_apis, resolver)
+            if not attachments:
+                raise MetagrossError("no symbols found for selected trace families")
+            for att in attachments:
+                b.attach_uprobe(
+                    name=lib_path, sym=att.symbol, fn_name=f"enter_{att.api.base}", pid=pid
+                )
+                b.attach_uretprobe(
+                    name=lib_path, sym=att.symbol, fn_name=f"exit_{att.api.base}", pid=pid
+                )
+        except Exception as exc:
+            raise MetagrossError(f"failed to attach probes: {exc}") from exc
+
+        if dashboard_port is not None:
+            from metagross import _publish
+
+            try:
+                # The receiver must be the invoking user's (or root's), before
+                # the token or any event is sent to it.
+                _publish.require_own_receiver(dashboard_port, {0, uid})
+                publisher = _publish.DashboardPublisher(
+                    dashboard_port,
+                    dashboard_token,
+                    os.path.basename(script),
+                )
+                startup.callback(publisher.close)
+                publisher.start()
+            except Exception as exc:
+                raise MetagrossError(f"cannot start dashboard delivery: {exc}") from exc
+
+        # Prepare both event sources before releasing the script.
+        try:
+            joiner = _events.Joiner()
+            renderer = _events.Renderer(stream, cfg.json_output, wall_minus_mono_ns, pid)
+            stats = (
+                _events.CaptureStats()
+                if cfg.show_stats or summary_stream is not None or publisher is not None
+                else None
+            )
+            render_broken = False
+            trace_failed = False
+            publisher_error_reported = False
+
+            def _report_publisher_error(message: str | None = None) -> None:
+                nonlocal publisher_error_reported
+                if publisher is None or publisher_error_reported:
+                    return
+                error = message if message is not None else publisher.pop_error()
+                if error is not None:
+                    print(f"metagross: {error}", file=sys.stderr)
+                    publisher_error_reported = True
+
+            def _emit_all(events):
+                nonlocal render_broken
+                emitted = False
+                for event in events:
+                    enriched = joiner.enrich(event)
+                    if stats is not None:
+                        stats.observe(enriched)
+                    if publisher is not None:
+                        try:
+                            publisher.offer(
+                                _events.event_record(enriched, wall_minus_mono_ns, pid)
+                            )
+                        except Exception as exc:
+                            publisher.drop_event(
+                                "dashboard event normalization failed: "
+                                f"{type(exc).__name__}"
+                            )
+                        _report_publisher_error()
+                    if render_broken:
+                        continue
+                    try:
+                        renderer.emit(enriched)
+                        emitted = True
+                    except MetagrossError as exc:
+                        print(f"metagross: {exc}", file=sys.stderr)
+                        render_broken = True
+                if emitted and not render_broken:
+                    try:
+                        renderer.flush()
+                    except MetagrossError as exc:
+                        print(f"metagross: {exc}", file=sys.stderr)
+                        render_broken = True
+
+            def _on_ring_event(_ctx, data, size):
+                joiner.on_gpu_event(_bpf.decode_event(ct.string_at(data, size)))
+
+            b["events"].open_ring_buffer(_on_ring_event)
+            profile_reader = _profile.ProfileReader(profile_r, drops_fd=drops_fd)
+        except Exception as exc:
+            raise MetagrossError(f"failed to open ring buffer: {exc}") from exc
+
+        # Preserve previous captures until the child confirms it is waiting.
+        try:
+            barrier.sendall(b"\x01")
+            if barrier.recv(1) != b"\x01":
+                raise BrokenPipeError
+        except BaseException as exc:
+            if publisher is not None:
+                publisher.abort("target exited before tracing began")
+            if not isinstance(exc, OSError):
+                raise
+            raise MetagrossError("target exited before tracing began") from None
+        try:
+            profile_reader.start()
+        except BaseException as exc:
+            if publisher is not None:
+                publisher.abort("cannot start profile reader")
+            if not isinstance(exc, Exception):
+                raise
+            raise MetagrossError(f"cannot start profile reader: {exc}") from exc
+        restore_signals = startup.enter_context(contextlib.ExitStack())
+        previous_sigterm = signal.signal(signal.SIGTERM, _forward_sigterm)
+        restore_signals.callback(signal.signal, signal.SIGTERM, previous_sigterm)
+        # Consume SIGINT between batches so it cannot interrupt attribution.
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+        restore_signals.callback(signal.pthread_sigmask, signal.SIG_SETMASK, previous_mask)
+        try:
+            _truncate_outputs(stream, summary_stream)
+        except BaseException as exc:
+            if publisher is not None:
+                publisher.abort("cannot prepare output files")
+            if not isinstance(exc, Exception):
+                raise
+            raise MetagrossError(f"cannot prepare output files: {exc}") from None
+        # After release, wait for the script even if tracing fails.
+        startup.pop_all()
+
     try:
         barrier.close()
+        libcuda_check_due = time.monotonic() + _LIBCUDA_CHECK_INTERVAL_S
         renderer.header()
         while not reaped:
             # Every call that returned before this instant is handed over
@@ -1094,7 +1091,7 @@ def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
             joiner.on_profile_record(rec)
         _emit_all(joiner.flush(time.monotonic_ns(), force=True))
 
-        # 9. Report loss counters as warnings and detach probes.
+        # Report loss counters as warnings and detach probes.
         lost = b["counters"][ct.c_int(0)].value
         dropped = b["counters"][ct.c_int(1)].value
         lost_profile = profile_reader.lost_records()
@@ -1136,30 +1133,20 @@ def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
             # wait; closed, it would raise SIGPIPE in a script that restored
             # the default handler.
             profile_reader.discard()
-    except BaseException:
-        signal.signal(signal.SIGTERM, previous_sigterm)
-        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
-        raise
     finally:
-        os.close(profile_r)
-        os.close(drops_fd)
-        b.cleanup()
-        if stream is not sys.stderr:
-            try:
-                stream.close()
-            except OSError as exc:
-                render_broken = True
-                print(f"metagross: {exc}", file=sys.stderr)
-
-    try:
-        while not reaped:  # tracing stopped early
-            _relay_interrupt(0.05)
-            wpid, status = os.waitpid(pid, os.WNOHANG)
-            reaped = wpid == pid
-        _relay_interrupt()
-    finally:
-        signal.signal(signal.SIGTERM, previous_sigterm)
-        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+        with contextlib.ExitStack() as cleanup:
+            cleanup.callback(_close_profile, profile_r)
+            cleanup.callback(_close_profile, drops_fd)
+            cleanup.callback(restore_signals.close)
+            cleanup.callback(_wait_untraced)
+            if not _detach_probes(b):
+                trace_failed = True
+            if stream is not sys.stderr:
+                try:
+                    stream.close()
+                except OSError as exc:
+                    render_broken = True
+                    print(f"metagross: {exc}", file=sys.stderr)
 
     target_exit_status = exit_status_from_wait(status)
     if stats is not None:
@@ -1226,7 +1213,6 @@ def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
             finally:
                 publisher.close()
 
-    # 10. Forward the target's exit status.
     return target_exit_status
 
 

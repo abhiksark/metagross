@@ -4684,6 +4684,13 @@ class EventLoopTest(unittest.TestCase):
             summary = json.load(stream)
         return status, rows, summary, stderr.getvalue()
 
+    def test_fork_failure_closes_startup_descriptors(self):
+        before = set(os.listdir("/proc/self/fd"))
+        with mock.patch("metagross.os.fork", side_effect=OSError("no processes")), \
+                self.assertRaisesRegex(MetagrossError, "no processes"):
+            self._run()
+        self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+
     def test_early_child_exit_preserves_both_outputs(self):
         def exit_early(*args):
             os._exit(1)
@@ -4864,6 +4871,31 @@ class EventLoopTest(unittest.TestCase):
         self.assertEqual(status, 143)
         self.assertEqual(summary["target"]["exit_status"], 143)
         self.assertIs(signal.getsignal(signal.SIGTERM), before)
+
+    def test_detach_failure_still_reaps_the_script_and_reports_its_status(self):
+        before = signal.getsignal(signal.SIGTERM)
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+        self.addCleanup(signal.signal, signal.SIGTERM, before)
+        self.addCleanup(signal.pthread_sigmask, signal.SIG_SETMASK, mask)
+        with mock.patch.object(_FakeBPF, "cleanup", side_effect=RuntimeError("detach")):
+            status, _, summary, stderr = self._run()
+        self.assertEqual(status, 7)
+        self.assertEqual(summary["target"]["exit_status"], 7)
+        self.assertIn("metagross: probe cleanup failed: detach", stderr)
+        self.assertTrue(summary["capture"]["trace_failed"])
+        self.assertFalse(summary["complete"])
+        self.assertIs(signal.getsignal(signal.SIGTERM), before)
+        self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, []), mask)
+
+    def test_detach_failure_after_poll_error_waits_for_the_script(self):
+        self._once_in_work(mock.Mock(side_effect=RuntimeError("poll failure")))
+        with mock.patch.object(_FakeBPF, "cleanup", side_effect=RuntimeError("detach")):
+            status, _, summary, stderr = self._run()
+        self.assertEqual(status, 7)
+        self.assertTrue(os.path.exists(os.path.join(self.project, "finished")))
+        self.assertFalse(summary["complete"])
+        self.assertIn("poll failure", stderr)
+        self.assertIn("detach", stderr)
 
     def test_a_tracer_error_lets_the_script_finish(self):
         def fail(_bpf):
