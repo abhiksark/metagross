@@ -58,33 +58,35 @@ _INDEX_HTML = b"""<!doctype html>
 </head>
 <body>
   <a class="skip-link" href="#workspace">Skip to trace workspace</a>
-  <header class="app-header">
-    <div class="brand">
-      <img class="brand-mark" src="/logo.svg" width="32" height="32" alt="">
-      <span class="brand-name">METAGROSS</span>
-      <span class="brand-separator"></span>
-      <span class="brand-product">Trace Analysis</span>
+  <header class="app-bar">
+    <div class="app-header">
+      <div class="brand">
+        <img class="brand-mark" src="/logo.svg" width="32" height="32" alt="">
+        <span class="brand-name">METAGROSS</span>
+        <span class="brand-separator"></span>
+        <span class="brand-product">Trace Analysis</span>
+      </div>
+      <div class="header-trace">
+        <span class="header-label">Report</span>
+        <strong id="trace-title">Waiting for trace</strong>
+      </div>
+      <div class="header-actions">
+        <span id="updated-at" class="updated-at">Connecting</span>
+        <button id="refresh-button" class="tool-button" type="button">Refresh</button>
+        <button id="pause-button" class="tool-button primary" type="button" aria-pressed="false">Pause</button>
+      </div>
     </div>
-    <div class="header-trace">
-      <span class="header-label">Report</span>
-      <strong id="trace-title">Waiting for trace</strong>
-    </div>
-    <div class="header-actions">
-      <span id="updated-at" class="updated-at">Connecting</span>
-      <button id="refresh-button" class="tool-button" type="button">Refresh</button>
-      <button id="pause-button" class="tool-button primary" type="button" aria-pressed="false">Pause</button>
-    </div>
-  </header>
 
-  <nav class="view-tabs" aria-label="Analysis views">
-    <button class="view-tab active" type="button" aria-current="page">Timeline</button>
-    <a class="view-tab" href="#summary-analysis">Summary</a>
-    <span class="view-context">CPU-side CUDA driver activity</span>
-    <div id="status-badge" class="status-badge waiting">
-      <span class="status-dot" aria-hidden="true"></span>
-      <span id="status-text">WAITING</span>
-    </div>
-  </nav>
+    <nav class="view-tabs" aria-label="Analysis views">
+      <a class="view-tab" href="#workspace" aria-current="location">Timeline</a>
+      <a class="view-tab" href="#summary-analysis">Summary</a>
+      <span class="view-context">CPU-side CUDA driver activity</span>
+      <div id="status-badge" class="status-badge waiting">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="status-text">WAITING</span>
+      </div>
+    </nav>
+  </header>
 
   <main id="workspace" class="workspace">
     <div id="warning" class="warning" role="status" hidden></div>
@@ -351,10 +353,12 @@ button { color: inherit; }
   white-space: nowrap;
 }
 
-.app-header {
+.app-bar {
   position: sticky;
   z-index: 10;
   top: 0;
+}
+.app-header {
   display: grid;
   grid-template-columns: minmax(240px, 1fr) minmax(220px, 1fr) minmax(240px, 1fr);
   align-items: center;
@@ -440,7 +444,7 @@ button:focus-visible, input:focus-visible, a:focus-visible, .timeline-scroll:foc
   text-decoration: none;
 }
 .view-tab:first-child { border-left: 1px solid #303030; }
-.view-tab.active { color: var(--text); background: var(--panel); box-shadow: inset 0 -2px var(--signal); }
+.view-tab[aria-current] { color: var(--text); background: var(--panel); box-shadow: inset 0 -2px var(--signal); }
 .view-tab:hover { color: var(--text); background: #292929; }
 .view-context { margin-left: 14px; color: var(--dim); font-size: 11px; }
 .status-badge {
@@ -728,7 +732,8 @@ th:nth-child(6), td:nth-child(6) { width: 10%; text-align: right; }
 .empty { color: var(--dim); font-family: var(--mono); font-size: 11px; }
 .scroll-hint { display: none; margin: 0; padding: 7px 9px; border-bottom: 1px solid var(--line); color: var(--dim); background: var(--panel-low); font-size: 11px; }
 
-.summary-analysis { margin-top: 18px; scroll-margin-top: 96px; }
+.workspace, .summary-analysis { scroll-margin-top: 120px; }
+.summary-analysis { margin-top: 18px; }
 .summary-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; color: var(--dim); font-size: 10px; }
 .summary-heading h2 { color: var(--text); }
 .summary-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
@@ -814,8 +819,16 @@ _APP_JS = rb"""(() => {
       viewerToken = "";
     }
   }
-  readViewerToken();
-  window.addEventListener("hashchange", readViewerToken);
+  function updateLocation() {
+    readViewerToken();
+    const target = window.location.hash === "#summary-analysis" ? "#summary-analysis" : "#workspace";
+    document.querySelectorAll(".view-tab").forEach((link) => {
+      if (link.hash === target) link.setAttribute("aria-current", "location");
+      else link.removeAttribute("aria-current");
+    });
+  }
+  updateLocation();
+  window.addEventListener("hashchange", updateLocation);
 
   // A pasted token takes the same session-storage path as the URL fragment,
   // but never enters the address bar or history.
@@ -1334,6 +1347,7 @@ _APP_JS = rb"""(() => {
   byId("zoom-in").addEventListener("click", () => setZoom(zoom * 2));
   byId("zoom-out").addEventListener("click", () => setZoom(zoom / 2));
   byId("zoom-reset").addEventListener("click", () => setZoom(1));
+  refreshButton.addEventListener("click", poll);
   pauseButton.addEventListener("click", () => {
     paused = !paused;
     pauseButton.textContent = paused ? "Resume" : "Pause";

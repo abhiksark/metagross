@@ -33,6 +33,8 @@ User-visible changes to Metagross. Versions follow `metagross.__version__`.
   keeps 4,096 distinct groups and counts further groups together.
 - Pausing and resuming the web dashboard no longer lets a delayed response
   overwrite the latest capture or schedule a second refresh timer.
+- Refresh updates the web dashboard once, including while paused. The
+  Timeline and Summary links now navigate in both directions.
 
 - Python 3.14 is tested. The unit suite now also passes inside a container
   and runs the tracing loop itself, with a real script and a fake ring

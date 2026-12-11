@@ -1261,6 +1261,32 @@ require("node:vm").runInNewContext(require("node:fs").readFileSync(0, "utf8"), {
         self.assertEqual(result.returncode, 0, result.stderr)
 
     @unittest.skipUnless(shutil.which("node"), "browser-script check needs Node.js")
+    def test_refresh_makes_one_request_and_preserves_pause_state(self):
+        self._run_poll_scenario(r"""
+  requests[0].resolve({ok: true, json: () => payload("LIVE", 1)});
+  await tick();
+  assert.equal(timers.size, 1);
+  for (const paused of [false, true]) {
+    if (paused) pause();
+    const before = requests.length;
+    element("refresh-button").click();
+    assert.equal(requests.length, before + 1);
+    assert.equal(timers.size, 0);
+    requests[before].resolve({ok: true, json: () => payload("LIVE", before + 1)});
+    await tick();
+    assert.equal(element("metric-events").textContent, String(before + 1));
+    assert.equal(timers.size, paused ? 0 : 1);
+  }
+  assert.equal(element("pause-button").textContent, "Resume");
+""")
+
+    def test_analysis_links_have_local_destinations(self):
+        html = _web._INDEX_HTML.decode()
+        for label, target in (("Timeline", "workspace"), ("Summary", "summary-analysis")):
+            self.assertRegex(html, f'<a [^>]*href="#{target}"[^>]*>{label}</a>')
+            self.assertIn(f'id="{target}"', html)
+
+    @unittest.skipUnless(shutil.which("node"), "browser-script check needs Node.js")
     def test_resume_ignores_older_dashboard_responses_and_errors(self):
         self._run_poll_scenario(r"""
   let finish;
