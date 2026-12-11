@@ -4686,71 +4686,6 @@ class ArchitectureTest(unittest.TestCase):
         self.assertIn("enter_cuLaunchKernel", out.getvalue())
 
 
-class RunLiveInitFailureTest(unittest.TestCase):
-    def setUp(self):
-        self.dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self.dir.cleanup)
-
-    def _run(self, bpf_factory, output_path=None):
-        cfg = Config(script=__file__, project_root=os.path.dirname(__file__),
-                     output_path=output_path)
-        creds = Credentials(os.getuid(), os.getgid(), "fixture", self.dir.name)
-        killed, reaped, writes = [], [], []
-
-        def fake_write(fd, data):
-            writes.append(fd)
-            return len(data)
-
-        with mock.patch("metagross.os.geteuid", return_value=0), \
-                mock.patch("metagross.validate_sudo", return_value=creds), \
-                mock.patch("metagross._bpf.find_libcuda", return_value="/unused"), \
-                mock.patch.dict("sys.modules", {"bcc": mock.Mock(BPF=bpf_factory)}), \
-                mock.patch("metagross._bpf.dlsym_resolver", return_value=lambda s: 1), \
-                mock.patch("metagross._bpf.resolve_attachments",
-                           return_value=[_stub_attachment()]), \
-                mock.patch("metagross._child_main",
-                           side_effect=AssertionError("child path must not run")), \
-                mock.patch("metagross.os.fork", return_value=4242), \
-                mock.patch("metagross.os.kill", side_effect=lambda p, s: killed.append(p)), \
-                mock.patch("metagross.os.waitpid",
-                           side_effect=lambda p, f=0: reaped.append(p) or (p, 0)), \
-                mock.patch("metagross.os.write", side_effect=fake_write):
-            with self.assertRaisesRegex(MetagrossError, "ring buffer"):
-                metagross.run_live(cfg)
-        return killed, reaped, writes
-
-    def test_ring_open_failure_kills_child_before_release(self):
-        class FakeBPF:
-            def __init__(self, *a, **k): self._maps = {"events": self}
-            def __getitem__(self, key): return self
-            def attach_uprobe(self, **k): pass
-            def attach_uretprobe(self, **k): pass
-            def open_ring_buffer(self, cb): raise RuntimeError("ring buffer open failed")
-            def cleanup(self): FakeBPF.cleaned = True
-        FakeBPF.cleaned = False
-        killed, reaped, writes = self._run(FakeBPF)
-        self.assertIn(4242, killed)          # child was signalled
-        self.assertIn(4242, reaped)          # and reaped
-        self.assertTrue(FakeBPF.cleaned)     # BPF object torn down
-        self.assertEqual(writes, [])         # barrier was never written to
-
-    def test_a_failed_start_keeps_the_previous_capture(self):
-        class FakeBPF:
-            def __init__(self, *a, **k): pass
-            def __getitem__(self, key): return self
-            def attach_uprobe(self, **k): pass
-            def attach_uretprobe(self, **k): pass
-            def open_ring_buffer(self, cb): raise RuntimeError("ring buffer open failed")
-            def cleanup(self): pass
-        os.chmod(self.dir.name, 0o700)
-        trace = os.path.join(self.dir.name, "trace.jsonl")
-        with open(trace, "wb") as handle:
-            handle.write(b"the previous capture")
-        self._run(FakeBPF, output_path=trace)
-        with open(trace, "rb") as handle:
-            self.assertEqual(handle.read(), b"the previous capture")
-
-
 class _FakeCounters:
     def __init__(self):
         self.values = {0: 0, 1: 0}
@@ -4876,6 +4811,37 @@ class EventLoopTest(unittest.TestCase):
             self._run()
         self.assertEqual(set(os.listdir("/proc/self/fd")), before)
 
+    def test_ring_open_failure_kills_child_before_release(self):
+        with mock.patch.object(_FakeBPF, "open_ring_buffer",
+                               side_effect=RuntimeError("cannot open ring")), \
+                mock.patch.object(socket.socket, "sendall") as send, \
+                mock.patch.object(os, "kill", wraps=os.kill) as kill, \
+                self.assertRaisesRegex(MetagrossError, "cannot open ring"):
+            self._run()
+        child = _FakeBPF.last.pid
+        send.assert_not_called()
+        kill.assert_called_once_with(child, signal.SIGKILL)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(child, os.WNOHANG)  # already reaped
+        self.assertTrue(_FakeBPF.last.cleaned)
+        self.assertFalse(self._in_work())
+
+    def _assert_start_failure_preserves_outputs(self, expected_error):
+        outputs = ((self.trace, b"previous trace"), (self.summary, b"previous summary"))
+        for path, contents in outputs:
+            with open(path, "wb") as handle:
+                handle.write(contents)
+        with self.assertRaisesRegex(MetagrossError, expected_error):
+            self._run()
+        for path, contents in outputs:
+            with open(path, "rb") as handle:
+                self.assertEqual(handle.read(), contents)
+
+    def test_ring_open_failure_preserves_both_outputs(self):
+        with mock.patch.object(_FakeBPF, "open_ring_buffer",
+                               side_effect=RuntimeError("cannot open ring")):
+            self._assert_start_failure_preserves_outputs("cannot open ring")
+
     def test_early_child_exit_preserves_both_outputs(self):
         def exit_early(*args):
             os._exit(1)
@@ -4883,16 +4849,9 @@ class EventLoopTest(unittest.TestCase):
         def wait_for_exit(bpf, callback):
             os.waitid(os.P_PID, bpf.pid, os.WEXITED | os.WNOWAIT)
 
-        for path in (self.trace, self.summary):
-            with open(path, "wb") as handle:
-                handle.write(b"previous")
         with mock.patch("metagross._child_main", exit_early), \
-                mock.patch.object(_FakeBPF, "open_ring_buffer", wait_for_exit), \
-                self.assertRaisesRegex(MetagrossError, "target exited"):
-            self._run()
-        for path in (self.trace, self.summary):
-            with open(path, "rb") as handle:
-                self.assertEqual(handle.read(), b"previous")
+                mock.patch.object(_FakeBPF, "open_ring_buffer", wait_for_exit):
+            self._assert_start_failure_preserves_outputs("target exited")
         self.assertTrue(_FakeBPF.last.cleaned)
 
     def test_output_preparation_failure_keeps_target_behind_barrier(self):
@@ -4903,14 +4862,9 @@ class EventLoopTest(unittest.TestCase):
         self.assertTrue(_FakeBPF.last.cleaned)
 
     def test_reader_start_failure_preserves_the_capture(self):
-        with open(self.trace, "wb") as handle:
-            handle.write(b"previous")
-        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError), \
-                self.assertRaisesRegex(MetagrossError, "profile reader"):
-            self._run()
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError):
+            self._assert_start_failure_preserves_outputs("profile reader")
         self.assertFalse(self._in_work())
-        with open(self.trace, "rb") as handle:
-            self.assertEqual(handle.read(), b"previous")
 
     def test_a_call_is_attributed_and_the_script_status_is_returned(self):
         self._once_in_work(lambda bpf: bpf.emit(16))
