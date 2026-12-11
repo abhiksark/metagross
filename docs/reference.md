@@ -133,9 +133,9 @@ sudo /usr/bin/python3 -m metagross \
 New trace and summary files have mode `0600` and are owned by the invoking user.
 Metagross truncates an existing output only when it is a regular, non-symlink
 file owned by that user with no other hard link, verified through the opened
-file descriptor. Trace
-and summary outputs must refer to different files, including through hard links;
-both are validated before either existing file is truncated. An existing file
+file descriptor. The target script, trace output and summary output must
+all be different files. Metagross checks both outputs before truncating
+either one. An existing file
 is emptied only once the probes are attached and the script is about to start,
 so a run that fails to start leaves the earlier capture intact.
 

@@ -4,6 +4,9 @@ User-visible changes to Metagross. Versions follow `metagross.__version__`.
 
 ## Unreleased
 
+- Metagross rejects a trace or summary destination that would overwrite
+  the target script.
+
 - Python 3.14 is tested. The unit suite now also passes inside a container
   and runs the tracing loop itself, with a real script and a fake ring
   buffer.

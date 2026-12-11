@@ -1040,7 +1040,7 @@ class OutputSafetyTest(unittest.TestCase):
                     )
                     try:
                         trace_stream, summary_stream = metagross._open_output_streams(
-                            trace, summary, self.uid, self.gid
+                            trace, summary, self.uid, self.gid, script=__file__
                         )
                     except MetagrossError as exc:
                         self.fail(f"empty output path must use the default: {exc}")
@@ -1057,8 +1057,8 @@ class OutputSafetyTest(unittest.TestCase):
                         with open(path, encoding="utf-8") as handle:
                             self.assertEqual(handle.read(), expected)
 
-    def _run_with_outputs(self, trace, summary, expected_error):
-        cfg = Config(script=__file__, project_root=os.path.dirname(__file__),
+    def _run_with_outputs(self, trace, summary, expected_error, *, script=__file__):
+        cfg = Config(script=script, project_root=os.path.dirname(script),
                      output_path=trace, summary_output_path=summary)
         creds = Credentials(self.uid, self.gid, "fixture", self.dir.name)
         with mock.patch("metagross.os.geteuid", return_value=0), \
@@ -1069,6 +1069,41 @@ class OutputSafetyTest(unittest.TestCase):
                            side_effect=AssertionError("target must not start")):
             with self.assertRaisesRegex(MetagrossError, expected_error):
                 metagross.run_live(cfg)
+
+    def test_neither_output_can_replace_the_script(self):
+        script = self._path("run.py")
+        alias = self._path("alias.py")
+        previous = self._path("previous")
+        os.symlink(script, alias)
+        with open(script, "wb") as handle:
+            handle.write(b"print('run')\n")
+        with open(previous, "wb") as handle:
+            handle.write(b"previous capture")
+        for target, trace, summary in ((script, script, None),
+                                       (script, None, script),
+                                       (alias, previous, script),
+                                       (alias, script, previous)):
+            with self.subTest(target=target, trace=trace, summary=summary):
+                self._run_with_outputs(trace, summary, "target script", script=target)
+                with open(script, "rb") as handle:
+                    self.assertEqual(handle.read(), b"print('run')\n")
+                with open(previous, "rb") as handle:
+                    self.assertEqual(handle.read(), b"previous capture")
+
+    def test_script_identity_is_checked_on_the_open_output(self):
+        script = self._path("run.py")
+        trace = self._path("trace")
+        with open(script, "wb") as handle:
+            handle.write(b"print('run')\n")
+
+        def open_swapped_output(path, *args, **kwargs):
+            os.rename(script, path)
+            return open_trace_output(path, *args, **kwargs)
+
+        with mock.patch("metagross.open_trace_output", open_swapped_output):
+            self._run_with_outputs(trace, None, "target script", script=script)
+        with open(trace, "rb") as handle:
+            self.assertEqual(handle.read(), b"print('run')\n")
 
     def test_hard_linked_outputs_are_rejected_without_truncation(self):
         trace, summary = self._path("trace"), self._path("summary")

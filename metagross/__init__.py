@@ -399,7 +399,7 @@ def _validate_output_paths(
         raise MetagrossError("trace output and summary output must be different files")
 
 
-def _open_output_streams(output_path, summary_output_path, uid, gid):
+def _open_output_streams(output_path, summary_output_path, uid, gid, *, script):
     """Validate both sinks and transfer their open streams, not yet truncated.
 
     The caller empties them with `_truncate_outputs` once tracing is certain
@@ -407,6 +407,7 @@ def _open_output_streams(output_path, summary_output_path, uid, gid):
     """
     _validate_output_paths(output_path, summary_output_path)
     try:
+        script_info = os.stat(script)
         with contextlib.ExitStack() as opened:
             streams = []
             for path in (output_path, summary_output_path):
@@ -416,6 +417,8 @@ def _open_output_streams(output_path, summary_output_path, uid, gid):
                 binary = opened.enter_context(
                     open_trace_output(path, uid, gid, truncate=False)
                 )
+                if os.path.samestat(script_info, os.fstat(binary.fileno())):
+                    raise MetagrossError(f"output {path!r} is the target script")
                 streams.append(opened.enter_context(
                     io.TextIOWrapper(binary, encoding="utf-8")
                 ))
@@ -787,7 +790,7 @@ def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
     # start that fails before then leaves an earlier capture intact.
     wall_minus_mono_ns = time.time_ns() - time.monotonic_ns()
     stream, summary_stream = _open_output_streams(
-        cfg.output_path, cfg.summary_output_path, uid, gid
+        cfg.output_path, cfg.summary_output_path, uid, gid, script=script
     )
 
     # 4. Pipes: profiling records (child -> parent) and the post-attach
