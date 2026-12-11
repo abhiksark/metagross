@@ -10,6 +10,7 @@ import json
 import os
 import queue
 import secrets
+import signal
 import threading
 
 
@@ -268,6 +269,8 @@ class DashboardPublisher:
 
     def _run_guarded(self) -> None:
         try:
+            # Only the controller's event loop should consume SIGINT.
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
             self._run()
         except BaseException as exc:
             self._disable(f"dashboard delivery failed: {exc}")

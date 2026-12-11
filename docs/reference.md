@@ -649,8 +649,10 @@ identify async tasks or individual source lines. A C extension API call can stil
 be attributed to its nearest active project Python caller.
 
 Target exit statuses from 0 through 255 are preserved. A target signal returns
-`128 + signal`, including 130 for Ctrl-C. Metagross passes Ctrl-C and SIGTERM
-on to the script and keeps tracing until the script exits, so a script that
+`128 + signal`, including 130 for Ctrl-C. Metagross forwards SIGINT and SIGTERM
+sent to the controller. A terminal Ctrl-C already reaches both processes
+in the foreground group, so the controller skips that duplicate signal.
+Metagross keeps tracing until the script exits, so a script that
 handles the signal shuts down as it would untraced and the capture still ends
 with its summary. If Metagross itself is killed, the kernel sends the script
 SIGTERM, so the script does not run on unattended. Metagross returns 1 for validation,

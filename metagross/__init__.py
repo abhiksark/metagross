@@ -1013,25 +1013,9 @@ def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
         if not isinstance(exc, Exception):
             raise
         raise MetagrossError(f"cannot prepare output files: {exc}") from None
-    barrier.close()
-
     # 9. Event loop: drain GPU events and profiling records, attribute,
     # render, and watch for the child's exit.
-    def _wait_untraced():
-        """Wait for a target that is no longer traced; pass Ctrl-C on."""
-        nonlocal status, reaped
-        while not reaped:
-            try:
-                _, status = os.waitpid(pid, 0)
-                reaped = True
-            except KeyboardInterrupt:
-                try:
-                    os.kill(pid, signal.SIGINT)
-                except OSError:
-                    pass
-
     status = None
-    interrupted = False
     reaped = False
     lost = 0
     dropped = 0
@@ -1050,22 +1034,20 @@ def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
             except OSError:
                 pass
 
-    def _forward_sigint(_signum, _frame):
-        # Pass the first Ctrl-C on and keep looping; the script's exit status
-        # yields 130 once it terminates. A handler, not KeyboardInterrupt: an
-        # exception raised inside the loop would drop profile records already
-        # taken off the pipe and leave later calls with a stale frame.
-        nonlocal interrupted
-        if not interrupted and not reaped:
-            interrupted = True
-            try:
-                os.kill(pid, signal.SIGINT)
-            except OSError:
-                pass
+    def _relay_interrupt(timeout=0):
+        # A terminal interrupt (kernel sender) already went to the entire
+        # foreground group. A signal sent to the controller needs relaying.
+        info = signal.sigtimedwait({signal.SIGINT}, timeout)
+        if info is not None and not reaped:
+            with contextlib.suppress(ProcessLookupError):
+                if info.si_pid or os.getpgid(pid) != os.getpgrp():
+                    os.kill(pid, signal.SIGINT)
 
     previous_sigterm = signal.signal(signal.SIGTERM, _forward_sigterm)
-    previous_sigint = signal.signal(signal.SIGINT, _forward_sigint)
+    # Consume SIGINT between batches so it cannot interrupt attribution.
+    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
     try:
+        barrier.close()
         renderer.header()
         while not reaped:
             # Every call that returned before this instant is handed over
@@ -1075,6 +1057,7 @@ def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
             # Do not sleep on the ring buffer while profile records are
             # waiting to be decoded.
             b.ring_buffer_poll(0 if profile_reader.has_backlog() else 50)
+            _relay_interrupt()
             for rec in profile_reader.poll():
                 joiner.on_profile_record(rec)
             _emit_all(joiner.flush(
@@ -1155,10 +1138,9 @@ def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
             profile_reader.discard()
     except BaseException:
         signal.signal(signal.SIGTERM, previous_sigterm)
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
         raise
     finally:
-        # From here on Ctrl-C raises again, as _wait_untraced() expects.
-        signal.signal(signal.SIGINT, previous_sigint)
         os.close(profile_r)
         os.close(drops_fd)
         b.cleanup()
@@ -1170,9 +1152,14 @@ def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
                 print(f"metagross: {exc}", file=sys.stderr)
 
     try:
-        _wait_untraced()  # returns at once unless tracing stopped early
+        while not reaped:  # tracing stopped early
+            _relay_interrupt(0.05)
+            wpid, status = os.waitpid(pid, os.WNOHANG)
+            reaped = wpid == pid
+        _relay_interrupt()
     finally:
         signal.signal(signal.SIGTERM, previous_sigterm)
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
 
     target_exit_status = exit_status_from_wait(status)
     if stats is not None:

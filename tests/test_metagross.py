@@ -4752,12 +4752,51 @@ class EventLoopTest(unittest.TestCase):
 
     def test_ctrl_c_reaches_the_script_and_the_capture_still_ends(self):
         before = signal.getsignal(signal.SIGINT)
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
         self._once_in_work(lambda _bpf: os.kill(os.getpid(), signal.SIGINT))
         status, _, summary, _ = self._run()
         self.assertEqual(status, 130)
         self.assertEqual(summary["target"]["exit_status"], 130)
         self.assertFalse(os.path.exists(os.path.join(self.project, "finished")))
         self.assertIs(signal.getsignal(signal.SIGINT), before)
+        self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, []), mask)
+
+    def test_one_terminal_ctrl_c_reaches_a_surviving_script_once(self):
+        import pty
+        import select
+
+        with open(self.script, "w", encoding="utf-8") as stream:
+            stream.write(
+                "import pathlib, signal, time\n"
+                "here = pathlib.Path(__file__).parent\n"
+                "received = []\n"
+                "signal.signal(signal.SIGINT, lambda *args: received.append(1))\n"
+                "(here / 'in-work').touch()\n"
+                "time.sleep(0.4)\n"
+                "(here / 'count').write_text(str(len(received)))\n")
+        # Give the controller and the target their own foreground group.
+        pid, terminal = pty.fork()
+        if pid == 0:
+            try:
+                self._once_in_work(lambda _bpf: os.write(1, b"ready\n"))
+                status, _, _, _ = self._run()
+                os._exit(status)
+            except BaseException:
+                os._exit(1)
+        try:
+            poller = select.poll()
+            poller.register(terminal, select.POLLIN)
+            self.assertTrue(poller.poll(5000))
+            self.assertIn(b"ready", os.read(terminal, 1024))
+            os.write(terminal, b"\x03")
+            poller.modify(terminal, 0)  # wait for hangup, ignoring echoed ^C
+            self.assertTrue(poller.poll(5000))
+        finally:
+            os.close(terminal)
+            _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+        with open(os.path.join(self.project, "count"), encoding="utf-8") as count:
+            self.assertEqual(count.read(), "1")
 
     def test_ctrl_c_while_profile_records_are_applied_keeps_attribution(self):
         # The script survives Ctrl-C and makes its next call from second().

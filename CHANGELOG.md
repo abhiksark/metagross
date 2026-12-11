@@ -12,6 +12,8 @@ User-visible changes to Metagross. Versions follow `metagross.__version__`.
   paths and project membership during attribution.
 - Viewers use the final memory totals from a matching summary when
   allocations and frees overlap across threads.
+- A single terminal Ctrl-C reaches the traced script once, even when the
+  script handles the interrupt and continues.
 
 - Python 3.14 is tested. The unit suite now also passes inside a container
   and runs the tracing loop itself, with a real script and a fake ring

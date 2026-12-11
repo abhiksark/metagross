@@ -7,6 +7,7 @@ import contextvars
 import os
 import queue
 import select
+import signal
 import struct
 import sys
 import threading
@@ -560,6 +561,8 @@ class ProfileReader:
 
     def _run(self) -> None:
         try:
+            # Only the controller's event loop should consume SIGINT.
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
             while True:
                 # Wait without taking the bytes, and raise the flag before
                 # taking them, so `_stream_is_empty` never finds the pipe
