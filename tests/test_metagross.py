@@ -628,29 +628,67 @@ class BenchmarkHarnessTest(unittest.TestCase):
         self.assertIn("2000", command)
         self.assertIn("--stats", command)
 
-    def test_profile_loss_is_read_from_the_stats_line(self):
-        match = self.benchmark["_PROFILE_LOSS_RE"].search(
-            "metagross: lost 12 profile records (writer overrun)\n"
-            "metagross: stats events=5 attributed=3 unknown=2 errors=0 lost=0 "
-            "dropped=0 lost_profile=12 refused=2 complete=false\n")
-        self.assertEqual(match.groups(), ("12", "2"))
+    STATS = ("metagross: stats events=5 attributed=3 unknown=2 errors=0 "
+             "lost=0 dropped=0 lost_profile=0 refused=0 complete=true\n")
 
-    def test_summary_counts_loss_and_uses_median(self):
-        summary = self.benchmark["_summarize"]([
-            {"elapsed_seconds": 3.0, "lost_events": 2,
-             "dropped_nested_calls": 0},
-            {"elapsed_seconds": 1.0, "lost_events": 0,
-             "dropped_nested_calls": 1},
-            {"elapsed_seconds": 2.0, "lost_events": 3,
-             "dropped_nested_calls": 0, "lost_profile_records": 7,
-             "refused_attributions": 4},
-        ])
-        self.assertEqual(summary["median_seconds"], 2.0)
+    def _sample(self, stderr, mode="full", stdout='{"median_seconds": 2.0}'):
+        result = subprocess.CompletedProcess([], 0, stdout, stderr)
+        with mock.patch.object(subprocess, "run", return_value=result):
+            return self.benchmark["_run_sample"]("image", "python-calls", mode, 10)
+
+    def test_traced_modes_require_valid_final_stats_bare_needs_none(self):
+        self.assertTrue(self._sample("", "bare")["complete"])
+        for mode in ("full", "no-attribution", "launch-only"):
+            for stderr in ("", self.STATS + "metagross: stats events=0\n"):
+                with self.subTest(mode=mode, stderr=stderr), \
+                        self.assertRaises(self.benchmark["BenchmarkError"]):
+                    self._sample(stderr, mode)
+
+    def test_incomplete_samples_keep_loss_but_not_timing_weight(self):
+        loss = ("metagross: lost 12 profile records (writer overrun)\n"
+                "metagross: stats events=5 attributed=3 unknown=2 errors=0 "
+                "lost=5 dropped=1 lost_profile=12 refused=2 complete=false\n")
+        incomplete = self._sample(self.STATS + loss, stdout='{"median_seconds": 99}')
+        self.assertFalse(incomplete["complete"])
+        complete = self._sample(self.STATS)
+        samples = [dict(complete, elapsed_seconds=1), dict(complete, elapsed_seconds=3),
+                   dict(incomplete, elapsed_seconds=99)]
+        summary = self.benchmark["_summarize"](samples)
+        self.assertEqual(summary["valid_samples"], 2)
+        self.assertEqual(summary["median_seconds"], 2)
+        self.assertEqual(summary["max_seconds"], 3)
+        self.assertEqual(summary["target_median_seconds"], 2)
         self.assertEqual(summary["lost_events"], 5)
         self.assertEqual(summary["dropped_nested_calls"], 1)
-        self.assertEqual(summary["lost_profile_records"], 7)
-        self.assertEqual(summary["refused_attributions"], 4)
-        self.assertIsNone(summary["target_median_seconds"])
+        self.assertEqual(summary["lost_profile_records"], 12)
+        self.assertEqual(summary["refused_attributions"], 2)
+
+    def test_no_ratio_for_stopped_trace_even_with_zero_loss(self):
+        args = self.benchmark["parse_args"]([
+            "--workload", "python-calls", "--mode", "bare", "--mode", "full",
+            "--warmups", "0", "--repetitions", "1"])
+
+        def run(command, **kwargs):
+            error = self.STATS.replace("true", "false") if "--stats" in command else ""
+            return subprocess.CompletedProcess(command, 0, '{"median_seconds": 1}', error)
+
+        output = io.StringIO()
+        with mock.patch.object(subprocess, "run", side_effect=run), \
+                contextlib.redirect_stderr(output):
+            report = self.benchmark["run_benchmark"](args)
+            self.benchmark["_print_summary"](report)
+        full = report["results"]["python-calls"]["full"]
+        self.assertFalse(full["samples"][0]["complete"])
+        self.assertEqual(full["valid_samples"], 0)
+        self.assertIn("0/1", output.getvalue())
+        for key in ("median_seconds", "min_seconds", "max_seconds", "ratio_to_bare",
+                    "target_median_seconds", "target_ratio_to_bare"):
+            self.assertIsNone(full[key], key)
+
+    def test_steady_state_metrics_require_a_finite_duration(self):
+        for value in ("null", "{}", '{"median_seconds": -1}', '{"median_seconds": 1e999}'):
+            with self.subTest(value=value), self.assertRaises(self.benchmark["BenchmarkError"]):
+                self._sample(self.STATS, stdout=value)
 
 
 @unittest.skipUnless(shutil.which("sh"), "requires a POSIX sh")

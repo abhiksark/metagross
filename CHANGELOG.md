@@ -36,6 +36,9 @@ User-visible changes to Metagross. Versions follow `metagross.__version__`.
 - Refresh updates the web dashboard once, including while paused. The
   Timeline and Summary links now navigate in both directions.
 - Event time cells omit the UTC offset, including at exact seconds.
+- The Docker overhead benchmark requires final stats for traced runs.
+  It reports how many samples were valid and excludes incomplete captures
+  from timings and ratios.
 
 - Python 3.14 is tested. The unit suite now also passes inside a container
   and runs the tracing loop itself, with a real script and a fake ring

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import math
 import platform
 import re
 import statistics
@@ -36,10 +37,9 @@ _TRACE_MOUNTS = (
     ("/sys/kernel/debug", "/sys/kernel/debug", "rw"),
     ("/sys/kernel/tracing", "/sys/kernel/tracing", "rw"),
 )
-_LOST_RE = re.compile(r"metagross: lost (\d+) events")
-_DROPPED_RE = re.compile(r"metagross: dropped (\d+) nested calls")
-_PROFILE_LOSS_RE = re.compile(
-    r"metagross: stats .*lost_profile=(\d+) refused=(\d+)")
+_STATS_RE = re.compile(
+    r"metagross: stats events=\d+ attributed=\d+ unknown=\d+ errors=\d+ "
+    r"lost=(\d+) dropped=(\d+) lost_profile=(\d+) refused=(\d+) complete=(true|false)")
 _LOSS_KEYS = ("lost_events", "dropped_nested_calls", "lost_profile_records",
               "refused_attributions")
 
@@ -140,24 +140,26 @@ def _run_sample(image: str, workload: str, mode: str,
         raise BenchmarkError(
             f"{workload} in {mode} mode exited {result.returncode}:\n"
             f"{result.stderr.strip()}")
-    lost = sum(int(value) for value in _LOST_RE.findall(result.stderr))
-    dropped = sum(int(value) for value in _DROPPED_RE.findall(result.stderr))
-    profile_loss = _PROFILE_LOSS_RE.search(result.stderr)
-    lost_profile, refused = (
-        map(int, profile_loss.groups()) if profile_loss else (0, 0))
-    sample = {
-        "elapsed_seconds": elapsed,
-        "lost_events": lost,
-        "dropped_nested_calls": dropped,
-        "lost_profile_records": lost_profile,
-        "refused_attributions": refused,
-    }
+    sample = dict.fromkeys(_LOSS_KEYS, 0)
+    sample.update(elapsed_seconds=elapsed, complete=True)
+    if mode != "bare":
+        # The target can succeed even when the tracer stopped early.
+        final = next((line for line in reversed(result.stderr.splitlines())
+                      if line.startswith("metagross: stats")), "")
+        stats = _STATS_RE.fullmatch(final)
+        if stats is None:
+            raise BenchmarkError(f"{workload} in {mode} mode has no valid final stats")
+        *counts, complete = stats.groups()
+        sample.update(zip(_LOSS_KEYS, map(int, counts)))
+        sample["complete"] = complete == "true" and not any(sample[k] for k in _LOSS_KEYS)
     if workload in STEADY_STATE_WORKLOADS:
         try:
-            sample["target_metrics"] = json.loads(
-                result.stdout.strip().splitlines()[-1]
-            )
-        except (IndexError, json.JSONDecodeError) as exc:
+            metrics = json.loads(result.stdout.strip().splitlines()[-1])
+            median = metrics["median_seconds"]
+            if type(median) not in (float, int) or median < 0 or not math.isfinite(median):
+                raise ValueError("invalid median_seconds")
+            sample["target_metrics"] = metrics
+        except (LookupError, TypeError, ValueError, OverflowError) as exc:
             raise BenchmarkError(
                 f"{workload} in {mode} mode emitted invalid metrics"
             ) from exc
@@ -193,17 +195,19 @@ def _environment(image: str) -> dict:
 
 
 def _summarize(samples: list[dict]) -> dict:
-    elapsed = [sample["elapsed_seconds"] for sample in samples]
+    valid = [sample for sample in samples if sample["complete"]]
+    elapsed = [sample["elapsed_seconds"] for sample in valid]
     summary = {
         "samples": samples,
-        "median_seconds": statistics.median(elapsed),
-        "min_seconds": min(elapsed),
-        "max_seconds": max(elapsed),
+        "valid_samples": len(valid),
+        "median_seconds": statistics.median(elapsed) if elapsed else None,
+        "min_seconds": min(elapsed, default=None),
+        "max_seconds": max(elapsed, default=None),
     }
     for key in _LOSS_KEYS:
-        summary[key] = sum(sample.get(key, 0) for sample in samples)
+        summary[key] = sum(sample[key] for sample in samples)
     target_elapsed = [
-        sample["target_metrics"]["median_seconds"] for sample in samples
+        sample["target_metrics"]["median_seconds"] for sample in valid
         if "target_metrics" in sample
     ]
     summary["target_median_seconds"] = (
@@ -248,12 +252,12 @@ def run_benchmark(args: argparse.Namespace) -> dict:
         for summary in summaries.values():
             summary["ratio_to_bare"] = (
                 summary["median_seconds"] / bare_median
-                if bare_median is not None else None
+                if bare_median and summary["median_seconds"] is not None else None
             )
             target_median = summary["target_median_seconds"]
             summary["target_ratio_to_bare"] = (
                 target_median / bare_target_median
-                if target_median is not None and bare_target_median is not None
+                if target_median is not None and bare_target_median
                 else None
             )
         results[workload] = summaries
@@ -275,12 +279,15 @@ def run_benchmark(args: argparse.Namespace) -> dict:
 
 def _print_summary(report: dict) -> None:
     print(
-        "WORKLOAD                 MODE                 E2E  E2E/BARE  "
-        "TARGET TARGET/BARE LOST PROFILE-LOST REFUSED",
+        "WORKLOAD                 MODE               VALID     E2E  E2E/BARE  "
+        "TARGET TARGET/BARE LOST DROPPED PROFILE-LOST REFUSED",
         file=sys.stderr,
     )
     for workload, modes in report["results"].items():
         for mode, result in modes.items():
+            valid = f"{result['valid_samples']}/{len(result['samples'])}"
+            median = result["median_seconds"]
+            median_text = f"{median:.3f}s" if median is not None else "-"
             ratio = result["ratio_to_bare"]
             ratio_text = f"{ratio:.2f}x" if ratio is not None else "-"
             target = result["target_median_seconds"]
@@ -291,9 +298,10 @@ def _print_summary(report: dict) -> None:
             )
             print(
                 f"{workload:24} {mode:17} "
-                f"{result['median_seconds']:6.3f}s {ratio_text:>9} "
+                f"{valid:>5} {median_text:>7} {ratio_text:>9} "
                 f"{target_text:>8} {target_ratio_text:>11} "
                 f"{result['lost_events']:4} "
+                f"{result['dropped_nested_calls']:7} "
                 f"{result['lost_profile_records']:12} "
                 f"{result['refused_attributions']:7}",
                 file=sys.stderr,

@@ -387,9 +387,15 @@ python3 examples/docker/benchmark_overhead.py \
   --output .benchmarks/steady-state.json
 ```
 
-The comparison is hardware- and software-specific; it is an overhead regression
-tool, not a model-performance benchmark. A nonzero count in any of the three
-loss columns means that capture was incomplete.
+The comparison measures tracing overhead on this hardware and software.
+Each traced run must print a valid final Metagross stats line. A missing or
+malformed line stops the benchmark. Bare runs need no stats line.
+
+`VALID` shows how many samples contributed to the timings. The JSON report
+retains incomplete samples with `complete` set to `false` and includes their
+loss counters. Only valid samples contribute to timing ranges, medians, and
+ratios. A stopped trace can be incomplete even with zero loss. When no valid
+samples remain, timings and ratios appear as `-` in the table and `null` in JSON.
 
 ## Troubleshooting
 
