@@ -5144,9 +5144,26 @@ class EventLoopTest(unittest.TestCase):
         self.assertTrue(_FakeBPF.last.cleaned)
 
 
+class _LiveScriptTest(unittest.TestCase):
+    def setUp(self):
+        project = tempfile.TemporaryDirectory(prefix="metagross-")
+        self.addCleanup(project.cleanup)
+        self.project = project.name
+        # The dropped target must be able to read but not replace fixtures.
+        os.chmod(self.project, 0o755)
+
+    def _script(self, name, source):
+        path = os.path.join(self.project, name)
+        with open(path, "x", encoding="utf-8") as script:
+            script.write(f"# {name}\n")
+            script.write(source)
+        os.chmod(path, 0o644)
+        return path
+
+
 @unittest.skipUnless(INTEGRATION and os.geteuid() == 0,
                      "needs RUN_EBPF_INTEGRATION=1 and root")
-class LiveTraceTest(unittest.TestCase):
+class LiveTraceTest(_LiveScriptTest):
     def _start_dashboard_receiver(self, token):
         state = _web.IngestDashboardState(recent_limit=500, refresh_seconds=0.05)
         server = _web._DashboardServer(
@@ -5170,9 +5187,9 @@ class LiveTraceTest(unittest.TestCase):
         nvcc = shutil.which("nvcc") or "/usr/local/cuda/bin/nvcc"
         if not os.path.exists(nvcc):
             self.skipTest("nvcc unavailable")
-        src = "/tmp/metagross_rt.cu"
-        binary = "/tmp/metagross_rt"
-        with open(src, "w") as f:
+        src = os.path.join(self.project, "runtime.cu")
+        binary = os.path.join(self.project, "runtime")
+        with open(src, "x", encoding="utf-8") as f:
             f.write(
                 "#include <cuda_runtime.h>\n"
                 "__global__ void bump(float *p) { p[threadIdx.x] += 1.0f; }\n"
@@ -5186,22 +5203,20 @@ class LiveTraceTest(unittest.TestCase):
                 "  cudaFree(dev);\n"
                 "  return host[0] == 1.0f ? 0 : 1;\n"
                 "}\n")
-        self.addCleanup(os.unlink, src)
         subprocess.run([nvcc, "-o", binary, src], check=True, timeout=300)
-        self.addCleanup(os.unlink, binary)
+        os.chmod(binary, 0o755)
         # A forked child would fall outside the TGID filter, so the wrapper
         # must exec the cudart binary, keeping the traced TGID.
-        wrapper = "/tmp/metagross_rt.py"
-        with open(wrapper, "w") as f:
-            f.write("import os\n"
-                    "def run_cudart():\n"
-                    f"    os.execv({binary!r}, [{binary!r}])\n"
-                    "run_cudart()\n")
-        self.addCleanup(os.unlink, wrapper)
+        wrapper = self._script(
+            "runtime.py",
+            "import os\n"
+            "def run_cudart():\n"
+            f"    os.execv({binary!r}, [{binary!r}])\n"
+            "run_cudart()\n")
         out_name = _fresh_output_path(self)
         proc = subprocess.run(
             ["/usr/bin/python3", "-m", "metagross", "--json", "--output",
-             out_name, "--project-root", "/tmp", wrapper],
+             out_name, "--project-root", self.project, wrapper],
             capture_output=True, text=True, timeout=300)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         with open(out_name) as handle:
@@ -5277,37 +5292,27 @@ class LiveTraceTest(unittest.TestCase):
         self.assertEqual(summary["top_kernels"][0]["kernel"], "vec_add")
 
     def test_exit_status_forwarded(self):
+        path = self._script("exit42.py", "raise SystemExit(42)\n")
         proc = subprocess.run(
-            ["/usr/bin/python3", "-m", "metagross", "--project-root", "/tmp",
-             self._failing_script()], capture_output=True, timeout=120)
+            ["/usr/bin/python3", "-m", "metagross", "--project-root", self.project,
+             path], capture_output=True, timeout=120)
         self.assertEqual(proc.returncode, 42)
-
-    def _failing_script(self):
-        path = "/tmp/metagross_exit42.py"
-        with open(path, "w") as f:
-            f.write("import sys\nsys.exit(42)\n")
-        self.addCleanup(os.unlink, path)
-        return path
 
     def test_target_runs_as_invoker(self):
         if "SUDO_UID" not in os.environ:
             self.skipTest("not under sudo")
-        path = "/tmp/metagross_whoami.py"
-        with open(path, "w") as f:
-            f.write("import os\nprint('uid', os.getuid())\n")
-        self.addCleanup(os.unlink, path)
+        path = self._script("whoami.py", "import os\nprint('uid', os.getuid())\n")
         proc = subprocess.run(
-            ["/usr/bin/python3", "-m", "metagross", "--project-root", "/tmp",
+            ["/usr/bin/python3", "-m", "metagross", "--project-root", self.project,
              path], capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn(f"uid {os.environ['SUDO_UID']}", proc.stdout)
 
     def test_ctrl_c_returns_130(self):
-        path = "/tmp/metagross_sleep.py"
-        with open(path, "w") as f:
-            f.write("import time\nprint('sleeping', flush=True)\ntime.sleep(60)\n")
-        self.addCleanup(os.unlink, path)
+        path = self._script(
+            "sleep.py", "import time\nprint('sleeping', flush=True)\ntime.sleep(60)\n")
         proc = subprocess.Popen(
-            ["/usr/bin/python3", "-m", "metagross", "--project-root", "/tmp",
+            ["/usr/bin/python3", "-m", "metagross", "--project-root", self.project,
              path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.assertIn("sleeping", proc.stdout.readline())
         proc.send_signal(2)  # SIGINT, as Ctrl-C would deliver
@@ -5342,24 +5347,14 @@ class LiveTraceTest(unittest.TestCase):
     def test_direct_dashboard_delivery_is_fileless_and_preserves_target_io(self):
         token = "live-dashboard-token-" + ("x" * 32)
         state, server = self._start_dashboard_receiver(token)
-        directory = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
-        os.chown(
-            directory,
-            int(os.environ.get("SUDO_UID", os.getuid())),
-            int(os.environ.get("SUDO_GID", os.getgid())),
-        )
-        script = os.path.join(directory, "direct_demo.py")
         with open("examples/gpu_demo.py", encoding="utf-8") as source:
             workload = source.read()
-        with open(script, "w", encoding="utf-8") as target:
-            target.write(
-                workload
-                + "\nimport os, sys\n"
-                + "print('target stderr sentinel', file=sys.stderr)\n"
-                + "print('dashboard token present', "
-                + "'METAGROSS_DASHBOARD_TOKEN' in os.environ, file=sys.stderr)\n"
-            )
+        script = self._script(
+            "direct_demo.py", workload
+            + "\nimport os, sys\n"
+            "print('target stderr sentinel', file=sys.stderr)\n"
+            "print('dashboard token present', "
+            "'METAGROSS_DASHBOARD_TOKEN' in os.environ, file=sys.stderr)\n")
         environment = os.environ.copy()
         environment["METAGROSS_DASHBOARD_TOKEN"] = token
 
@@ -5372,7 +5367,7 @@ class LiveTraceTest(unittest.TestCase):
                 "--dashboard-port",
                 str(server.server_port),
                 "--project-root",
-                directory,
+                self.project,
                 script,
             ],
             capture_output=True,
@@ -5405,26 +5400,17 @@ class LiveTraceTest(unittest.TestCase):
         self.assertEqual(summary["capture"]["events"], event_count)
         self.assertEqual(summary["capture"]["delivery_dropped"], 0)
         self.assertEqual(summary["target"]["exit_status"], 0)
-        self.assertEqual(os.listdir(directory), ["direct_demo.py"])
+        self.assertEqual(os.listdir(self.project), ["direct_demo.py"])
 
     def test_wrong_dashboard_token_never_releases_target_barrier(self):
         receiver_token = "receiver-live-token-" + ("r" * 32)
         state, server = self._start_dashboard_receiver(receiver_token)
-        directory = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
-        os.chown(
-            directory,
-            int(os.environ.get("SUDO_UID", os.getuid())),
-            int(os.environ.get("SUDO_GID", os.getgid())),
-        )
-        sentinel = os.path.join(directory, "target-ran")
-        script = os.path.join(directory, "must_not_run.py")
-        with open(script, "w", encoding="utf-8") as target:
-            target.write(
-                "from pathlib import Path\n"
-                f"Path({sentinel!r}).write_text('ran')\n"
-                "print('target executed')\n"
-            )
+        sentinel = _fresh_output_path(self)  # writable by the target
+        script = self._script(
+            "must_not_run.py",
+            "from pathlib import Path\n"
+            f"Path({sentinel!r}).write_text('ran')\n"
+            "print('target executed')\n")
         wrong_token = "wrong-live-token-" + ("w" * 32)
         environment = os.environ.copy()
         environment["METAGROSS_DASHBOARD_TOKEN"] = wrong_token
@@ -5438,7 +5424,7 @@ class LiveTraceTest(unittest.TestCase):
                 "--dashboard-port",
                 str(server.server_port),
                 "--project-root",
-                directory,
+                self.project,
                 script,
             ],
             capture_output=True,
@@ -5454,6 +5440,23 @@ class LiveTraceTest(unittest.TestCase):
         self.assertNotIn(receiver_token, proc.stderr)
         self.assertNotIn(wrong_token, proc.stderr)
         self.assertEqual(state.payload()["status"], "WAITING")
+
+
+class LiveFixtureTest(unittest.TestCase):
+    def test_overlapping_jobs_own_separate_scripts_and_clean_up_independently(self):
+        jobs = [LiveTraceTest("test_exit_status_forwarded") for _ in range(2)]
+        for job in jobs:
+            job.setUp()
+            self.addCleanup(job.doCleanups)
+        self.assertNotEqual(jobs[0].project, jobs[1].project)
+        first, second = (job._script("run.py", "pass\n") for job in jobs)
+        for job, path in zip(jobs, (first, second)):
+            self.assertEqual(os.path.dirname(path), job.project)
+            self.assertEqual(os.stat(job.project).st_mode & 0o022, 0)
+            self.assertEqual(os.stat(path).st_mode & 0o444, 0o444)
+        jobs[0].doCleanups()
+        self.assertFalse(os.path.exists(first))
+        self.assertTrue(os.path.isfile(second))
 
 
 class ProbeCleanupCheckTest(unittest.TestCase):
@@ -5501,22 +5504,20 @@ def _torch_available():
 
 @unittest.skipUnless(INTEGRATION and os.geteuid() == 0 and _torch_available(),
                      "needs integration env and CUDA-enabled torch")
-class TorchSmokeTest(unittest.TestCase):
+class TorchSmokeTest(_LiveScriptTest):
     def test_forward_pass_attributed(self):
-        path = "/tmp/metagross_torch.py"
-        with open(path, "w") as f:
-            f.write(
-                "import torch\n"
-                "def forward_step(a, b):\n"
-                "    return (a @ b).sum().item()\n"
-                "a = torch.randn(256, 256, device='cuda')\n"
-                "b = torch.randn(256, 256, device='cuda')\n"
-                "print('sum', forward_step(a, b))\n")
-        self.addCleanup(os.unlink, path)
+        path = self._script(
+            "torch_smoke.py",
+            "import torch\n"
+            "def forward_step(a, b):\n"
+            "    return (a @ b).sum().item()\n"
+            "a = torch.randn(256, 256, device='cuda')\n"
+            "b = torch.randn(256, 256, device='cuda')\n"
+            "print('sum', forward_step(a, b))\n")
         out_name = _fresh_output_path(self)
         proc = subprocess.run(
             ["/usr/bin/python3", "-m", "metagross", "--json", "--output",
-             out_name, "--project-root", "/tmp", path],
+             out_name, "--project-root", self.project, path],
             capture_output=True, text=True, timeout=300)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         with open(out_name) as handle:
