@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import atexit
 import contextvars
-import itertools
 import os
 import queue
 import select
@@ -41,7 +40,6 @@ _MAX_QUEUED_CHUNKS = 256  # 64 KiB reads the controller may fall behind by
 _POLL_CHUNKS = 8  # 64 KiB reads decoded per call, so the caller's loop keeps turning
 _MUST_DELIVER_TIMEOUT_S = 1.0  # wait on a full pipe for a record that must arrive
 _STALL_COOLDOWN_S = 30.0  # after such a wait times out, do not wait again this soon
-_IDENTITY_CHECK_EVERY = 64  # records between checks that the fds are still the tracer's
 
 # Every record starts with this 6-byte common header.
 _COMMON = struct.Struct("<BIB")  # rtype, seq, _reserved
@@ -165,6 +163,23 @@ def _fd_identity(fd: int):
     return info.st_dev, info.st_ino
 
 
+def _checked_writer(fd, write):
+    """Pin and validate the endpoint for each write, including retries."""
+    identity = _fd_identity(fd)
+
+    def send(data):
+        # Another thread may replace fd between validation and the write.
+        pinned = os.dup(fd)
+        try:
+            if identity is None or _fd_identity(pinned) != identity:
+                raise OSError("profile descriptor replaced")
+            write(pinned, data)
+        finally:
+            os.close(pinned)
+
+    return send
+
+
 def _wait_writable(fd: int, timeout_s: float) -> None:
     """Sleep until `fd` accepts a write, fails, or the timeout passes."""
     poller = select.poll()  # not select(): the fd number may exceed 1023
@@ -202,33 +217,28 @@ class _DropCountWriter:
     The descriptors are numbers in the target's own process. A target that
     closes the descriptors it inherited can later be handed the same numbers
     for its own files, so the writer stops for good (`closed`) on any write
-    error other than a full pipe, and when `still_ours`, asked every
-    `_IDENTITY_CHECK_EVERY` records, says the numbers now name other files.
+    error other than a full pipe, including a change of destination.
     """
 
-    def __init__(self, fd: int, os_write=os.write, clock=time.monotonic,
+    def __init__(self, fd: int, write_record=None, clock=time.monotonic,
                  drops_fd: int | None = None, wait_writable=_wait_writable,
-                 still_ours=lambda: True, on_closed=lambda: None):
+                 on_closed=lambda: None):
         self._fd = fd
-        self._os_write = os_write
+        self._write_record = write_record or _checked_writer(fd, os.write)
         self._clock = clock
         self._wait_writable = wait_writable
-        self._still_ours = still_ours
         self._on_closed = on_closed
-        # True once in every `_IDENTITY_CHECK_EVERY` calls; this runs for
-        # each record, so it is one C call rather than a Python counter.
-        self._identity_check_due = itertools.cycle(
-            (False,) * (_IDENTITY_CHECK_EVERY - 1) + (True,)).__next__
         self._no_wait_before = 0.0
-        self._drops_fd = drops_fd
+        self._notify_drop = (_checked_writer(drops_fd, os.eventfd_write)
+                             if drops_fd is not None else None)
         self.dropped = 0
         self.closed = False
 
     def _count_drop(self) -> None:
         self.dropped += 1
-        if self._drops_fd is not None:
+        if self._notify_drop is not None:
             try:
-                os.eventfd_write(self._drops_fd, 1)
+                self._notify_drop(1)
             except OSError:
                 self.closed = True  # a broken trace channel must never kill the target
 
@@ -237,9 +247,6 @@ class _DropCountWriter:
             # Each thread that still emits is told, so it can drop its hook.
             self._on_closed()
             return False
-        if self._identity_check_due() and not self._still_ours():
-            self.closed = True
-            return False
         # Every record is well under PIPE_BUF (the largest, a FRAME_DEF,
         # is at most ~6 + 16 + 2*_MAX_STR bytes), so a successful os.write
         # on a pipe is always atomic here: the return value is never a
@@ -247,7 +254,7 @@ class _DropCountWriter:
         if record_type(data) in (FRAME_DEF, HOOK_REPLACED, END):
             return self._write_or_time_out(data)
         try:
-            self._os_write(self._fd, data)
+            self._write_record(data)
         except BlockingIOError:
             self._count_drop()
             return False
@@ -265,7 +272,7 @@ class _DropCountWriter:
         deadline = now + _MUST_DELIVER_TIMEOUT_S if may_wait else now
         while True:
             try:
-                self._os_write(self._fd, data)
+                self._write_record(data)
             except BlockingIOError:
                 now = self._clock()
                 if now >= deadline:
@@ -838,8 +845,7 @@ def install(write_fd: int, project_root: str,
         threading.setprofile(None)
         sys.setprofile(None)
 
-    writer = _DropCountWriter(write_fd, drops_fd=drops_fd,
-                              still_ours=still_ours, on_closed=stop_profiling)
+    writer = _DropCountWriter(write_fd, drops_fd=drops_fd, on_closed=stop_profiling)
     emitter = _FrameEmitter(writer.write)
     _current_emitter = emitter
 

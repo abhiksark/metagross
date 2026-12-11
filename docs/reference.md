@@ -524,10 +524,11 @@ on several threads `gpu_total` need not rise and fall row by row.
 ## Overhead and limits
 
 The profiling callback runs for every Python call/return and emits records for
-project frames. On one desktop machine it added roughly 4 to 5 µs to each call
-of a project function and 0.4 to 0.5 µs to every other Python call (Python 3.10
-and 3.13). Short-lived or Python-call-heavy programs can therefore slow down
-substantially; measure overhead on the target workload. On the same machine a
+project frames. On one desktop machine an empty project function took about
+7.3 µs per call with the Python 3.10 hook enabled and a separate process
+draining the pipe. This includes checking the destination on every write.
+Short-lived or Python-call-heavy programs can slow down substantially.
+Measure overhead on the target workload. In a separate experiment a
 traced driver call took about 2 µs longer at the median and 3 µs at the 99th
 percentile: a PyTorch kernel launch went from 2.8 µs to 4.7 µs with the launch
 probes alone, and to 5.2 µs with every probe and Python attribution. Metagross
@@ -628,10 +629,9 @@ counts toward `gpu_total`.
 drain and render them can overflow the BPF ring buffer. Metagross prints a lost
 event warning; a trace with that warning is incomplete.
 
-**High Python call rates**: A script that calls project functions faster than
-Metagross reads the records, several hundred thousand calls per second on one
-desktop machine, fills the profile pipe. The script then drops records instead
-of waiting. Metagross forgets the frames it knew at that point, so calls near
+**High Python call rates** can fill the profile pipe when a script produces
+records faster than Metagross reads them. The script then drops ordinary
+records. Metagross forgets the frames it knew at that point, so calls near
 the loss are `<unknown>`, never a stale frame, and the capture is incomplete.
 
 The Docker example includes a repeatable bare/full/no-attribution/launch-only
@@ -888,9 +888,10 @@ before target code runs; controller descriptors do not intentionally cross
 into target code. A script that closes them, for example by closing every
 descriptor it inherited, ends attribution for the rest of the run: the
 profiling hook removes itself, later calls are `<unknown>`, and the capture is
-marked incomplete. The hook stops on the first failed write and checks every
-64 records that its descriptor numbers still name the tracer's files, so its
-records do not go into a file the script opened later. Arguments remain unchanged. The
+marked incomplete. Before writing a record or notifying the controller of a
+drop, the hook duplicates the descriptor and checks the duplicate against
+the original channel. It stops if the number has been reused or no spare
+descriptor is available. Arguments remain unchanged. The
 bootstrap removes the producer token before the target can inspect its environment.
 
 `python -m` puts the working directory first on Python's import path, and the

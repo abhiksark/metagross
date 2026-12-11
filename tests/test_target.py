@@ -133,6 +133,28 @@ class TargetExecutionTest(unittest.TestCase):
         self.assertEqual(
             stdout, "b'request served\\nfrom the child\\n'\nNone\n")
 
+    def test_low_file_limit_allows_reuse_without_corrupting_logs(self):
+        source = (
+            "import os\n"
+            "def handle(): pass\n"
+            "handle()\n"
+            "os.closerange(3, 32)\n"
+            "for index in range(14):\n"
+            "    fd = os.open(str(index), os.O_WRONLY | os.O_CREAT, 0o600)\n"
+            "    os.write(fd, b'ok')\n"
+            "handle()\n"
+        )
+        setup = (
+            "import resource\n"
+            "resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32))\n"
+            f"os.chdir({self.directory!r})\n"
+        )
+        code, _, stderr, _ = self._run(source, setup=setup)
+        self.assertEqual(code, 0, stderr)
+        for index in range(14):
+            with open(os.path.join(self.directory, str(index)), "rb") as log:
+                self.assertEqual(log.read(), b"ok")
+
     def test_tracer_descriptors_sit_above_the_numbers_a_script_gets(self):
         source = (
             "import os\n"

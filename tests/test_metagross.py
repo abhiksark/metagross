@@ -64,7 +64,8 @@ def _encode_frame(kind, tid, ts_ns, func, path, line):
 def _writer(os_write, **options):
     """A profile writer on a fake descriptor that never sleeps."""
     return _profile._DropCountWriter(
-        7, os_write=os_write, wait_writable=lambda fd, timeout_s: None,
+        7, write_record=lambda data: os_write(7, data),
+        wait_writable=lambda fd, timeout_s: None,
         **options)
 
 
@@ -1993,7 +1994,8 @@ class ProfileDropTest(unittest.TestCase):
             now[0] += timeout_s
 
         writer = _profile._DropCountWriter(
-            7, os_write=write, clock=lambda: now[0], wait_writable=wait)
+            7, write_record=lambda data: write(7, data),
+            clock=lambda: now[0], wait_writable=wait)
         emitter = _profile._FrameEmitter(writer.write)
         emitter.emit(_profile.CALL, 1, 10, "a", "/p/a.py", 1)
         self.assertEqual(waits, [_profile._MUST_DELIVER_TIMEOUT_S])
@@ -2024,23 +2026,51 @@ class ProfileDropTest(unittest.TestCase):
         self.assertEqual(len(attempts), 1)
         self.assertEqual(writer.dropped, 0)
 
-    def test_writer_stops_when_the_number_names_another_file(self):
-        # The script closed the descriptor and opened a file that was given
-        # the same number: writes would succeed, into the script's file.
-        written = []
-        ours = [True]
-        writer = _writer(lambda fd, data: written.append(data),
-                         still_ours=lambda: ours[0])
+    def test_writer_stops_before_writing_to_a_reused_number(self):
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        self.addCleanup(os.close, w)
+        writer = _profile._DropCountWriter(w)
         emitter = _profile._FrameEmitter(writer.write)
-        for _ in range(_profile._IDENTITY_CHECK_EVERY * 2):
-            emitter.span(1, 10, "step")
-        self.assertFalse(writer.closed)
-        ours[0] = False
-        before = len(written)
-        for _ in range(_profile._IDENTITY_CHECK_EVERY * 3):
-            emitter.span(1, 10, "step")
+        emitter.span(1, 10, "step")
+        self.assertTrue(os.read(r, 4096))
+        with tempfile.TemporaryFile() as log:
+            os.dup2(log.fileno(), w, inheritable=False)
+            emitter.span(1, 20, "step")
+            emitter.end(30)
+            self.assertEqual(os.fstat(log.fileno()).st_size, 0)
         self.assertTrue(writer.closed)
-        self.assertLess(len(written) - before, _profile._IDENTITY_CHECK_EVERY)
+
+    def test_retry_does_not_write_to_a_replaced_pipe(self):
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        self.addCleanup(os.close, w)
+        os.set_blocking(w, False)
+        with self.assertRaises(BlockingIOError):
+            while True:
+                os.write(w, b"x" * 4096)
+        with tempfile.TemporaryFile() as log:
+            def replace(fd, timeout):
+                os.dup2(log.fileno(), fd, inheritable=False)
+
+            writer = _profile._DropCountWriter(w, wait_writable=replace)
+            writer.write(_profile.encode_end(1))
+            self.assertEqual(os.fstat(log.fileno()).st_size, 0)
+        self.assertTrue(writer.closed)
+
+    def test_drop_notification_never_goes_to_a_reused_descriptor(self):
+        drops = os.eventfd(0, os.EFD_NONBLOCK)
+        self.addCleanup(os.close, drops)
+
+        def full(fd, data):
+            raise BlockingIOError()
+
+        writer = _writer(full, drops_fd=drops)
+        with tempfile.TemporaryFile() as log:
+            os.dup2(log.fileno(), drops, inheritable=False)
+            writer.write(_profile.encode_span(1, 10, "step"))
+            self.assertEqual(os.fstat(log.fileno()).st_size, 0)
+        self.assertTrue(writer.closed)
 
     def test_waiting_for_room_sleeps_on_the_descriptor(self):
         r, w = os.pipe()
