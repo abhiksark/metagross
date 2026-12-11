@@ -21,6 +21,8 @@ User-visible changes to Metagross. Versions follow `metagross.__version__`.
   1023. A profile reader error marks the capture incomplete.
 - Captures ending in signal death or `os._exit` are marked incomplete
   even with `--no-attribution`. Normal exit codes are preserved.
+- Closing spans out of order clears the affected context without retaining
+  closed spans or invalidating a parent task's active span.
 
 - Python 3.14 is tested. The unit suite now also passes inside a container
   and runs the tracing loop itself, with a real script and a fake ring

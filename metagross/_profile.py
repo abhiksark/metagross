@@ -802,6 +802,9 @@ def report_span() -> None:
     _spans_used = True
     stack = open_spans.get()
     name = stack[-1].name if stack else None
+    if stack and name is None:
+        # A span inherited from another context has since closed.
+        open_spans.set(())
     if name != getattr(_reported_span, "name", None):
         # Record the change before writing it: the write makes Python calls,
         # and the hook must find nothing left to report from inside them.

@@ -26,8 +26,7 @@ def span(name: str):
         if current is mine:
             _profile.open_spans.set(outer)
         elif entry in current:
-            # Closed while another span was innermost: none of the spans
-            # open in this context can be trusted any more.
-            for other in current:
-                other.name = None
+            # Forget this context's ambiguous stack. Other contexts may
+            # still be using the same outer entries.
+            _profile.open_spans.set(())
         _profile.report_span()

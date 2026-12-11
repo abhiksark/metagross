@@ -2817,9 +2817,26 @@ class SpanApiTest(unittest.TestCase):
         next(second)
         first.close()
         second.close()
+        self.assertEqual(_profile.open_spans.get(), ())
         with metagross.span("later"):
             pass
         self.assertEqual(names(), ["first", "second", None, "later", None])
+
+    def test_interleaving_in_a_copy_keeps_the_parent_span_intact(self):
+        names = self._capture_span_reports()
+
+        def interleave():
+            first = metagross.span("first")
+            second = metagross.span("second")
+            first.__enter__()
+            second.__enter__()
+            first.__exit__(None, None, None)
+            second.__exit__(None, None, None)
+
+        with metagross.span("request"):
+            contextvars.copy_context().run(interleave)
+            _profile.report_span()
+        self.assertEqual(names(), ["request", "first", "second", None, "request", None])
 
     def test_inherited_span_stops_reporting_once_it_closes(self):
         names = self._capture_span_reports()
@@ -2840,6 +2857,7 @@ class SpanApiTest(unittest.TestCase):
             _profile.report_span()
             self.assertEqual(names(), ["stranded", "mine"])
         other.run(_profile.report_span)
+        self.assertEqual(other.run(_profile.open_spans.get), ())
         self.assertEqual(names(), ["stranded", "mine", None])
 
 

@@ -247,6 +247,7 @@ rather than guess:
 - Closing a span while another span opened later in the same task or thread is
   still open (possible with interleaved generators or manual `__enter__` and
   `__exit__` calls) makes every span open there report `null` until it closes.
+  Other contexts keep their own open spans.
 - Task switches are detected when the resumed task enters a Python function,
   which `asyncio` always does. Schedulers that resume in the middle of a
   function, such as greenlets and gevent, are not supported: their calls can
