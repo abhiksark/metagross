@@ -7,6 +7,7 @@ import json
 import os
 import selectors
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -30,18 +31,21 @@ class TargetExecutionTest(unittest.TestCase):
             stream.write(source)
         profile = tempfile.TemporaryFile()
         self.addCleanup(profile.close)
-        barrier_r, barrier_w = os.pipe()
+        barrier, child_barrier = socket.socketpair()
+        self.addCleanup(barrier.close)
+        barrier.settimeout(5)
         drops_fd = os.eventfd(0, os.EFD_NONBLOCK)
         self.addCleanup(os.close, drops_fd)
         code = (
-            "import os, sys, atexit, builtins\n"
+            "import os, sys, atexit, builtins, socket\n"
             "from metagross import _child_main\n"
             "builtins.controller_only = True\n"
             "atexit.register(lambda: print('controller finalizer'))\n"
             "creds = None\n"
             + setup
             + f"_child_main({self.script!r}, {list(args)!r}, creds, "
-            f"{barrier_r}, {profile.fileno()}, {drops_fd}, {self.directory!r}, "
+            f"socket.socket(fileno={child_barrier.fileno()}), "
+            f"{profile.fileno()}, {drops_fd}, {self.directory!r}, "
             f"{attribution!r})\n"
         )
         try:
@@ -50,11 +54,11 @@ class TargetExecutionTest(unittest.TestCase):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                pass_fds=(barrier_r, profile.fileno(), drops_fd),
+                pass_fds=(child_barrier.fileno(), profile.fileno(), drops_fd),
                 env=env,
             )
         finally:
-            os.close(barrier_r)
+            child_barrier.close()
 
         def cleanup():
             if proc.poll() is None:
@@ -62,12 +66,16 @@ class TargetExecutionTest(unittest.TestCase):
             proc.communicate(timeout=5)
 
         self.addCleanup(cleanup)
-        self.addCleanup(os.close, barrier_w)
-        return proc, barrier_w, profile
+        return proc, barrier, profile
+
+    def _release(self, barrier):
+        barrier.sendall(b"\x01")
+        self.assertEqual(barrier.recv(1), b"\x01")
+        barrier.close()
 
     def _run(self, source, args=(), **kwargs):
         proc, barrier, profile = self._start(source, args, **kwargs)
-        os.write(barrier, b"\x01")
+        self._release(barrier)
         stdout, stderr = proc.communicate(timeout=10)
         profile.seek(0)
         records = _profile.RecordReader().feed(profile.read())
@@ -289,7 +297,7 @@ class TargetExecutionTest(unittest.TestCase):
             "import builtins, os\n"
             "print(os.getpid(), hasattr(builtins, 'controller_only'))\n"
         )
-        os.write(barrier, b"\x01")
+        self._release(barrier)
         stdout, stderr = proc.communicate(timeout=10)
         self.assertEqual(proc.returncode, 0, stderr)
         self.assertEqual(stdout, f"{proc.pid} False\n")
@@ -299,7 +307,10 @@ class TargetExecutionTest(unittest.TestCase):
         with selectors.DefaultSelector() as selector:
             selector.register(proc.stdout, selectors.EVENT_READ)
             self.assertEqual(selector.select(0.1), [])
-            os.write(barrier, b"\x01")
+            barrier.sendall(b"\x01")
+            self.assertEqual(barrier.recv(1), b"\x01")
+            self.assertEqual(selector.select(0.1), [])
+            barrier.close()
             self.assertTrue(selector.select(5))
         stdout, stderr = proc.communicate(timeout=10)
         self.assertEqual((proc.returncode, stdout, stderr), (0, "released\n", ""))

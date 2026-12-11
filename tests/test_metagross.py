@@ -2125,6 +2125,17 @@ class ProfileReaderTest(unittest.TestCase):
     def setUp(self):
         _reset_seq()
 
+    def test_failed_thread_start_releases_its_private_pipe_end(self):
+        r, w = os.pipe()
+        self.addCleanup(os.close, w)
+        reader = _profile.ProfileReader(r)
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError), \
+                self.assertRaises(RuntimeError):
+            reader.start()
+        os.close(r)
+        with self.assertRaises(BrokenPipeError):
+            os.write(w, b"no reader")
+
     def test_poll_flushes_a_pending_gap_left_unresolved_by_this_drain(self):
         # Burst-then-quiet: the gap is first revealed on a first-sighting
         # FRAME_DEF (no ts_ns), and the CALL that would normally resolve it
@@ -4654,6 +4665,42 @@ class EventLoopTest(unittest.TestCase):
         with open(self.summary, encoding="utf-8") as stream:
             summary = json.load(stream)
         return status, rows, summary, stderr.getvalue()
+
+    def test_early_child_exit_preserves_both_outputs(self):
+        def exit_early(*args):
+            os._exit(1)
+
+        def wait_for_exit(bpf, callback):
+            os.waitid(os.P_PID, bpf.pid, os.WEXITED | os.WNOWAIT)
+
+        for path in (self.trace, self.summary):
+            with open(path, "wb") as handle:
+                handle.write(b"previous")
+        with mock.patch("metagross._child_main", exit_early), \
+                mock.patch.object(_FakeBPF, "open_ring_buffer", wait_for_exit), \
+                self.assertRaisesRegex(MetagrossError, "target exited"):
+            self._run()
+        for path in (self.trace, self.summary):
+            with open(path, "rb") as handle:
+                self.assertEqual(handle.read(), b"previous")
+        self.assertTrue(_FakeBPF.last.cleaned)
+
+    def test_output_preparation_failure_keeps_target_behind_barrier(self):
+        with mock.patch("metagross._truncate_outputs", side_effect=OSError("full")), \
+                self.assertRaisesRegex(MetagrossError, "cannot prepare output"):
+            self._run()
+        self.assertFalse(self._in_work())
+        self.assertTrue(_FakeBPF.last.cleaned)
+
+    def test_reader_start_failure_preserves_the_capture(self):
+        with open(self.trace, "wb") as handle:
+            handle.write(b"previous")
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError), \
+                self.assertRaisesRegex(MetagrossError, "profile reader"):
+            self._run()
+        self.assertFalse(self._in_work())
+        with open(self.trace, "rb") as handle:
+            self.assertEqual(handle.read(), b"previous")
 
     def test_a_call_is_attributed_and_the_script_status_is_returned(self):
         self._once_in_work(lambda bpf: bpf.emit(16))

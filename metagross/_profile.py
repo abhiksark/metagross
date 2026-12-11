@@ -531,14 +531,7 @@ class ProfileReader:
 
     def __init__(self, fd: int, max_chunks: int = _MAX_QUEUED_CHUNKS,
                  drops_fd: int | None = None):
-        # Own a PRIVATE dup of the read end. The main thread may close the
-        # original profile_r (e.g. _cleanup_before_release); closing an fd
-        # under a blocked os.read is undefined, and the number could be
-        # reused. The dup shares the pipe's open file description, so it still
-        # sees EOF when the child closes the write end, and the reader thread
-        # closes only its own dup.
-        self._fd = os.dup(fd)
-        self._pipe_fd = fd  # the caller's; only ever checked for emptiness
+        self._pipe_fd = fd  # owned by the controller
         self._drops_fd = drops_fd
         self._q: queue.Queue = queue.Queue(maxsize=max_chunks)
         self._reader = RecordReader()
@@ -555,7 +548,15 @@ class ProfileReader:
         self.drained_ns = 0
 
     def start(self) -> None:
-        self._thread.start()
+        # The thread owns a private descriptor so the controller can close
+        # its end independently, including if startup fails.
+        self._fd = os.dup(self._pipe_fd)
+        try:
+            self._thread.start()
+        except BaseException:
+            if self._thread.ident is None:
+                os.close(self._fd)
+            raise
 
     def _run(self) -> None:
         try:

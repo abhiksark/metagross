@@ -548,7 +548,7 @@ def _libcuda_mismatch_warning(
 
 
 def _child_main(
-    script, script_args, creds, barrier_r, profile_w, drops_fd, project_root,
+    script, script_args, creds, barrier, profile_w, drops_fd, project_root,
     python_attribution
 ) -> NoReturn:
     """Drop credentials, await attachment, and exec the target interpreter."""
@@ -559,11 +559,14 @@ def _child_main(
     _forbid_new_privileges()
     _die_with_parent()
 
-    # A controller that died before the signal was armed is caught here: the
-    # barrier reads end-of-file.
-    if os.read(barrier_r, 1) == b"":
-        _exit_flushed(1)  # parent died before releasing the barrier
-    os.close(barrier_r)
+    # Acknowledge attachment after dropping privileges. Only the subsequent
+    # close releases us, so output preparation can still abort the launch.
+    with barrier:
+        if barrier.recv(1) != b"\x01":
+            _exit_flushed(1)
+        barrier.sendall(b"\x01")
+        if barrier.recv(1):
+            _exit_flushed(1)
 
     # Pin the runner to this installation even when the target's working
     # directory has no Metagross package. Credentials are already dropped.
@@ -793,15 +796,14 @@ def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
         cfg.output_path, cfg.summary_output_path, uid, gid, script=script
     )
 
-    # 4. Pipes: profiling records (child -> parent) and the post-attach
-    # barrier (parent -> child).
+    # 4. A profile pipe and a two-way startup barrier.
+    import socket
+
     profile_r, profile_w = os.pipe()
-    barrier_r, barrier_w = os.pipe()
+    barrier, child_barrier = socket.socketpair()
     # The target adds to this counter for every profile record it drops; a
     # dropped record is otherwise invisible until a later one arrives.
     drops_fd = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
-    for fd in (profile_r, profile_w, barrier_r, barrier_w):
-        os.set_inheritable(fd, False)
     # Raise the profile pipe's capacity beyond the default 64KiB to
     # mitigate its throughput cap; a failed bump is fine.
     try:
@@ -814,13 +816,13 @@ def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
     pid = os.fork()
     if pid == 0:
         os.close(profile_r)
-        os.close(barrier_w)
+        barrier.close()
         try:
             _child_main(
                 script,
                 cfg.script_args,
                 creds,
-                barrier_r,
+                child_barrier,
                 profile_w,
                 drops_fd,
                 cfg.project_root,
@@ -831,7 +833,7 @@ def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
         finally:
             _exit_flushed(1)
     os.close(profile_w)
-    os.close(barrier_r)
+    child_barrier.close()
     os.set_blocking(profile_r, True)
 
     b = None
@@ -845,7 +847,8 @@ def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
             os.waitpid(pid, 0)
         except (ChildProcessError, OSError):
             pass
-        for fd in (barrier_w, profile_r, drops_fd):
+        barrier.close()
+        for fd in (profile_r, drops_fd):
             try:
                 os.close(fd)
             except OSError:
@@ -972,8 +975,6 @@ def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
             joiner.on_gpu_event(_bpf.decode_event(ct.string_at(data, size)))
 
         b["events"].open_ring_buffer(_on_ring_event)
-        # Pre-barrier: dup profile_r into a private fd the reader thread owns.
-        # A failed os.dup() still runs _cleanup_before_release() below.
         profile_reader = _profile.ProfileReader(profile_r, drops_fd=drops_fd)
     except BaseException as exc:
         _cleanup_before_release()
@@ -981,29 +982,38 @@ def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
             raise
         raise MetagrossError(f"failed to open ring buffer: {exc}") from exc
 
-    # 8. Release the barrier only after probes, dashboard delivery, the ring
-    # buffer, and the profile reader are all ready.
+    # 8. Preserve previous captures until the child confirms it is waiting.
+    # On failure, reap it before closing the barrier so it cannot run.
     try:
-        _truncate_outputs(stream, summary_stream)
-    except OSError as exc:
-        if publisher is not None:
-            publisher.abort("cannot prepare output files")
-        _cleanup_before_release()
-        raise MetagrossError(f"cannot prepare output files: {exc}") from None
-    try:
-        os.write(barrier_w, b"\x01")
-    except OSError:
+        barrier.sendall(b"\x01")
+        if barrier.recv(1) != b"\x01":
+            raise BrokenPipeError
+    except BaseException as exc:
         if publisher is not None:
             publisher.abort("target exited before tracing began")
         _cleanup_before_release()
+        if not isinstance(exc, OSError):
+            raise
         raise MetagrossError("target exited before tracing began") from None
-    os.close(barrier_w)
-    # This ordering is required: once the reader thread is blocked in
-    # os.read, a pre-barrier _cleanup_before_release() that closes profile_r
-    # would be closing an fd under a blocked read, which is undefined.
-    # Starting only after the barrier guarantees the cleanup path above can
-    # never run against a live reader thread.
-    profile_reader.start()
+    try:
+        profile_reader.start()
+    except BaseException as exc:
+        if publisher is not None:
+            publisher.abort("cannot start profile reader")
+        _cleanup_before_release()
+        if not isinstance(exc, Exception):
+            raise
+        raise MetagrossError(f"cannot start profile reader: {exc}") from exc
+    try:
+        _truncate_outputs(stream, summary_stream)
+    except BaseException as exc:
+        if publisher is not None:
+            publisher.abort("cannot prepare output files")
+        _cleanup_before_release()
+        if not isinstance(exc, Exception):
+            raise
+        raise MetagrossError(f"cannot prepare output files: {exc}") from None
+    barrier.close()
 
     # 9. Event loop: drain GPU events and profiling records, attribute,
     # render, and watch for the child's exit.

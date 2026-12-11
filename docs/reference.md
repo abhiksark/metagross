@@ -135,9 +135,10 @@ Metagross truncates an existing output only when it is a regular, non-symlink
 file owned by that user with no other hard link, verified through the opened
 file descriptor. The target script, trace output and summary output must
 all be different files. Metagross checks both outputs before truncating
-either one. An existing file
-is emptied only once the probes are attached and the script is about to start,
-so a run that fails to start leaves the earlier capture intact.
+either one. Metagross empties existing files after attaching the probes,
+receiving confirmation from the waiting child and starting the profile
+reader. The child stays blocked until both outputs are ready. A failure
+before output preparation leaves the earlier capture intact.
 
 Output parent directories must be owned by root or the invoking user. Symlinked
 parents and group- or other-writable non-sticky parents are rejected. Standard
@@ -192,7 +193,7 @@ function's return before it releases that function's local variables, so a
 driver call made by a destructor at function exit, such as a free, is
 attributed to the caller.
 
-The target remains behind a pipe barrier until every uprobe and uretprobe
+The target remains behind a startup barrier until every uprobe and uretprobe
 pair is attached for its exact process ID. API calls that occur before any
 project frame is active are attributed as unknown rather than suppressed.
 A call is written once it is at least 100 ms old and Metagross has read the
