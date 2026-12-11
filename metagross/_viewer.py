@@ -98,8 +98,8 @@ class TraceModel:
     first_timestamp: str | None = None
     last_timestamp: str | None = None
     summary: dict | None = None
-    summary_mismatch: bool = False
     summary_expected_events: int | None = None
+    _pid: int | None = None
 
     def __post_init__(self) -> None:
         self.recent: collections.deque[ViewerEvent] = collections.deque(
@@ -114,6 +114,10 @@ class TraceModel:
         self.spans = Groups(Aggregate)
 
     def observe(self, event: ViewerEvent) -> None:
+        if not self.events:
+            self._pid = event.pid
+        elif self._pid != event.pid:
+            self._pid = None  # mixed trace, even once the first row expires
         self.events += 1
         self.attributed += event.function is not None
         self.cuda_errors += event.return_code != 0
@@ -146,18 +150,23 @@ class TraceModel:
             self._last_gpu_total = gpu_total
             self._sample_peak = max(self._sample_peak, gpu_total)
             self.memory_samples.append((event.timestamp, gpu_total))
-        if self.summary_expected_events is not None:
-            self.summary_mismatch = self.summary_expected_events != self.events
+
+    @property
+    def summary_mismatch(self) -> bool:
+        if self.summary is None:
+            return False
+        if self.summary_expected_events != self.events:
+            return True
+        target = self.summary.get("target")
+        if self.events and isinstance(target, dict) and "pid" in target:
+            return not _is_bounded_int(target["pid"]) or target["pid"] != self._pid
+        return False
 
     def _final_memory(self, name: str, fallback: int) -> int:
         # Rows follow call entry time. Only the controller sees all returns
         # in order. Recheck the match as rows and summaries arrive separately.
         if self.summary is None or self.summary_mismatch:
             return fallback
-        target = self.summary.get("target")
-        if isinstance(target, dict) and "pid" in target and self.recent:
-            if target["pid"] != self.recent[-1].pid:
-                return fallback
         memory = self.summary.get("memory")
         value = memory.get(name) if isinstance(memory, dict) else None
         return value if _is_bounded_int(value) and value >= 0 else fallback
@@ -173,7 +182,6 @@ class TraceModel:
     def clear_summary(self) -> None:
         self.summary = None
         self.summary_expected_events = None
-        self.summary_mismatch = False
 
     def load_summary(self, summary: dict) -> None:
         if not isinstance(summary, dict):
@@ -196,7 +204,6 @@ class TraceModel:
             )
         self.summary = summary
         self.summary_expected_events = events - delivery_dropped
-        self.summary_mismatch = self.summary_expected_events != self.events
 
     @property
     def status(self) -> str:
@@ -559,15 +566,13 @@ def render_snapshot(model: TraceModel, width: int = 120,
             width,
         )
     )
-    if model.summary_mismatch and model.summary is not None:
-        expected = model.summary["capture"]["events"]
-        lines.append(
-            _fit(
-                f"WARNING: summary reports {expected} events but trace contains "
-                f"{model.events}",
-                width,
-            )
-        )
+    if model.summary_mismatch:
+        expected = model.summary_expected_events
+        if expected == model.events:
+            warning = "summary target PID does not match the trace"
+        else:
+            warning = f"summary expects {expected} events but trace contains {model.events}"
+        lines.append(_fit(f"WARNING: {warning}", width))
 
     lines.extend(_fit(f"Incomplete: {reason}", width)
                  for reason in model.incomplete_reasons())

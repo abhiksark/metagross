@@ -820,9 +820,9 @@ web server returns 130.
 | `LIVE` | Events are available without a final matching summary. |
 | `PAUSED` | Terminal follower consumption is paused. |
 | `EVENTS ONLY` | Snapshot has valid events but no completeness summary. |
-| `COMPLETE` | Summary declares completeness and event count matches. |
+| `COMPLETE` | Summary declares completeness and matches the trace. |
 | `INCOMPLETE` | Capture or direct delivery reports loss/failure. Every viewer prints the reason, for example `7 profile records lost`. |
-| `MISMATCH` | Observed event count disagrees with the summary. |
+| `MISMATCH` | The expected event count or recorded target PID disagrees with the trace. |
 | `MALFORMED` or ` / MALFORMED` | Invalid lines were skipped; inspect the count. |
 | `LIVE / SUMMARY ERROR` | Non-empty summary is invalid; retry occurs on change. |
 | `ERROR` | Trace read or direct capture error prevents normal following. |

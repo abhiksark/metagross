@@ -109,9 +109,26 @@ class ViewerModelTest(unittest.TestCase):
                                 "memory": {"observed_outstanding_bytes": value}})
             self.assertEqual(model.observed_outstanding_bytes, 4)
         model.load_summary({"schema_version": 1, "capture": {"events": 1},
-                            "target": {"pid": 999},
+                            "target": {"pid": 999}, "complete": True,
                             "memory": {"observed_outstanding_bytes": 7}})
         self.assertEqual(model.observed_outstanding_bytes, 4)
+        self.assertEqual(model.status, "MISMATCH")
+        self.assertIn("target PID", "\n".join(_viewer.render_snapshot(model)))
+
+    def test_summary_pid_matches_the_entire_trace_even_after_rows_expire(self):
+        summary = {"schema_version": 1, "complete": True, "capture": {"events": 2},
+                   "target": {"pid": 42}, "memory": {"observed_outstanding_bytes": 91}}
+        for first_pid, expected in [(7, "MISMATCH"), (42, "COMPLETE")]:
+            with self.subTest(first_pid=first_pid):
+                model = _viewer.TraceModel(recent_limit=1)
+                model.load_summary(summary)
+                for pid in (first_pid, 42):
+                    model.observe(_viewer.parse_event(_record(pid=pid, details={"gpu_total": 3})))
+                self.assertEqual(model.status, expected)
+                self.assertEqual(model.observed_outstanding_bytes, 3 if first_pid == 7 else 91)
+                model.clear_summary()
+                self.assertFalse(model.summary_mismatch)
+                self.assertEqual(model.observed_outstanding_bytes, 3)
 
     def test_summary_can_include_peak_from_missing_dashboard_rows(self):
         model = _viewer.TraceModel()

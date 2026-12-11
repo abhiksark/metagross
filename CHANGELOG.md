@@ -12,7 +12,8 @@ User-visible changes to Metagross. Versions follow `metagross.__version__`.
 - Identical functions defined in different files keep their own source
   paths and project membership during attribution.
 - Viewers use the final memory totals from a matching summary when
-  allocations and frees overlap across threads.
+  allocations and frees overlap across threads. A summary for another
+  process reports `MISMATCH` even if the event counts agree.
 - A single terminal Ctrl-C reaches the traced script once, even when the
   script handles the interrupt and continues.
 - Failed starts release the files and descriptors they acquired. A probe
