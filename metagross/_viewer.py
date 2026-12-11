@@ -10,6 +10,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 import shutil
 import stat
 import sys
@@ -514,9 +515,8 @@ def _top(groups: dict, limit: int = 8):
 
 
 def _time_cell(timestamp: str) -> str:
-    if "T" in timestamp:
-        return timestamp.split("T", 1)[1][:12]
-    return timestamp[:12]
+    clock = re.search(r"T(\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?)", timestamp)
+    return clock.group(1) if clock else timestamp[:12]
 
 
 def render_snapshot(model: TraceModel, width: int = 120,

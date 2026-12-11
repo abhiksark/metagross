@@ -2225,6 +2225,19 @@ async function paste(text, blocked = false) {
         self.assertEqual(payload["timeline"]["omitted"], 0)
         self.assertEqual(payload["timeline"]["events"][-1]["id"], "150")
 
+    def test_time_cell_omits_the_offset_and_keeps_milliseconds(self):
+        for suffix, expected in [("+05:30", "03:43:20"),
+                                 ("-07:00", "03:43:20"),
+                                 ("Z", "03:43:20"),
+                                 (".123456+01:00", "03:43:20.123"),
+                                 (".12Z", "03:43:20.12")]:
+            with self.subTest(suffix=suffix):
+                timestamp = "2026-01-01T03:43:20" + suffix
+                event = _viewer.parse_event(_record(timestamp=timestamp))
+                payload = _web._event_payload(event)
+                self.assertEqual(payload["time"], expected)
+                self.assertEqual(payload["timestamp"], timestamp)
+
     def test_timeline_omits_invalid_timestamp_without_guessing(self):
         model = _viewer.TraceModel()
         model.observe(_viewer.parse_event(_record(timestamp="not-a-timestamp")))

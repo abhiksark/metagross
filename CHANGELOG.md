@@ -35,6 +35,7 @@ User-visible changes to Metagross. Versions follow `metagross.__version__`.
   overwrite the latest capture or schedule a second refresh timer.
 - Refresh updates the web dashboard once, including while paused. The
   Timeline and Summary links now navigate in both directions.
+- Event time cells omit the UTC offset, including at exact seconds.
 
 - Python 3.14 is tested. The unit suite now also passes inside a container
   and runs the tracing loop itself, with a real script and a fake ring

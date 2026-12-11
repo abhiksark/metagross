@@ -455,6 +455,8 @@ Pause freezes the displayed capture while the server keeps receiving events.
 Resume requests the latest state and ignores any earlier pending response.
 Refresh requests one update and leaves the pause setting unchanged.
 The Timeline and Summary links move between the two sections of the report.
+Event time cells show the recorded local time with up to three fractional
+digits. The full timestamp retains the UTC offset.
 Timeline bars show observed CPU-side CUDA API call duration; they do not claim
 GPU kernel execution timing. Stop the server with Ctrl-C.
 
