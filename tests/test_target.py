@@ -42,10 +42,11 @@ class TargetExecutionTest(unittest.TestCase):
             "builtins.controller_only = True\n"
             "atexit.register(lambda: print('controller finalizer'))\n"
             "creds = None\n"
+            f"profile_fd, drops_fd = {profile.fileno()}, {drops_fd}\n"
             + setup
             + f"_child_main({self.script!r}, {list(args)!r}, creds, "
             f"socket.socket(fileno={child_barrier.fileno()}), "
-            f"{profile.fileno()}, {drops_fd}, {self.directory!r}, "
+            f"profile_fd, drops_fd, {self.directory!r}, "
             f"{attribution!r})\n"
         )
         try:
@@ -163,19 +164,58 @@ class TargetExecutionTest(unittest.TestCase):
             with open(os.path.join(self.directory, str(index)), "rb") as log:
                 self.assertEqual(log.read(), b"ok")
 
-    def test_tracer_descriptors_sit_above_the_numbers_a_script_gets(self):
-        source = (
-            "import os\n"
-            "print(sorted(int(n) for n in os.listdir('/proc/self/fd')))\n"
-        )
-        code, stdout, stderr, _ = self._run(source)
+    def _tracer_descriptors(self, *, setup="", exec_child=False):
+        # The interpreter can open unrelated files. Identify our fixture
+        # before exec, including the eventfd ID because eventfds share an inode.
+        identify = """
+import os, json, resource
+def identity(fd):
+    stat = os.fstat(fd)
+    with open(f"/proc/self/fdinfo/{fd}") as info:
+        counter = next((s for s in info if s.startswith("eventfd-id:")), None)
+    return [stat.st_dev, stat.st_ino, counter]
+"""
+        setup += identify + """
+os.environ["TEST_TRACER_IDS"] = json.dumps([identity(profile_fd), identity(drops_fd)])
+"""
+        probe = identify + """
+expected = json.loads(os.environ["TEST_TRACER_IDS"])
+unrelated = os.eventfd(0)
+found = []
+for name in os.listdir("/proc/self/fd"):
+    fd = int(name)
+    try:
+        key = identity(fd)
+    except OSError:
+        continue  # the directory listing itself has already closed
+    if key in expected:
+        found.append((expected.index(key), fd, os.get_inheritable(fd)))
+print(json.dumps([resource.getrlimit(resource.RLIMIT_NOFILE)[0], found]), flush=True)
+"""
+        source = probe
+        if exec_child:
+            source += ("import subprocess, sys\n"
+                       f"subprocess.run([sys.executable, '-c', {probe!r}], "
+                       "close_fds=False, check=True)\n")
+        code, stdout, stderr, _ = self._run(source, setup=setup)
         self.assertEqual(code, 0, stderr)
-        # Standard streams, the directory listing itself, and the two
-        # tracer descriptors.
-        numbers = json.loads(stdout)
-        self.assertEqual(numbers[:4], [0, 1, 2, 3])
-        self.assertEqual(len(numbers), 6, numbers)
-        self.assertGreater(numbers[4], 900)
+        target, *children = map(json.loads, stdout.splitlines())
+        limit, descriptors = target
+        self.assertCountEqual([index for index, _, _ in descriptors], [0, 1])
+        if exec_child:
+            self.assertEqual(len(children), 1)
+            self.assertEqual(children[0][1], [])
+        return limit, descriptors
+
+    def test_tracer_descriptors_sit_above_the_numbers_a_script_gets(self):
+        low_limit = ("import resource\n"
+                     "resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32))\n")
+        for setup in ("", low_limit):
+            with self.subTest(setup=setup):
+                limit, descriptors = self._tracer_descriptors(setup=setup)
+                floor = (65536 if limit < 0 else min(limit, 65536)) - 16
+                for _, fd, _ in descriptors:
+                    self.assertGreaterEqual(fd, floor)
 
     def test_target_is_signalled_when_the_controller_dies(self):
         # PR_GET_PDEATHSIG (2) reads back what the child armed before exec.
@@ -316,22 +356,9 @@ class TargetExecutionTest(unittest.TestCase):
         self.assertEqual((proc.returncode, stdout, stderr), (0, "released\n", ""))
 
     def test_trace_descriptors_do_not_reach_exec_descendants(self):
-        # The target holds the profile pipe and the drop counter, nothing else.
-        source = (
-            "import os, subprocess, sys\n"
-            "fds = [int(fd) for fd in os.listdir('/proc/self/fd') "
-            "if int(fd) > 2 and os.path.exists('/proc/self/fd/' + fd)]\n"
-            "assert len(fds) == 2, fds\n"
-            "for fd in fds:\n"
-            "    assert not os.get_inheritable(fd)\n"
-            "    check = 'import os; assert not os.path.exists(' "
-            "+ repr('/proc/self/fd/' + str(fd)) + ')'\n"
-            "    subprocess.run([sys.executable, '-c', check], "
-            "close_fds=False, check=True)\n"
-            "print('closed')\n"
-        )
-        code, stdout, stderr, _ = self._run(source)
-        self.assertEqual((code, stdout, stderr), (0, "closed\n", ""))
+        _, descriptors = self._tracer_descriptors(exec_child=True)
+        for _, _, inheritable in descriptors:
+            self.assertFalse(inheritable)
 
     def test_target_environment_removes_dashboard_secret(self):
         code, stdout, stderr, _ = self._run(
