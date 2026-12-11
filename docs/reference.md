@@ -918,8 +918,10 @@ descriptor it inherited, ends attribution for the rest of the run: the
 profiling hook removes itself, later calls are `<unknown>`, and the capture is
 marked incomplete. Before writing a record or notifying the controller of a
 drop, the hook duplicates the descriptor and checks the duplicate against
-the original channel. It stops if the number has been reused or no spare
-descriptor is available. Arguments remain unchanged. The
+the original channel. For drop notifications it checks the Linux
+`eventfd-id` in `/proc/self/fdinfo`, since distinct counters share an inode.
+It stops if the destination cannot be verified or no spare descriptor is
+available. Arguments remain unchanged. The
 bootstrap removes the producer token before the target can inspect its environment.
 
 `python -m` puts the working directory first on Python's import path, and the

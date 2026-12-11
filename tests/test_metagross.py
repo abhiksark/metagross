@@ -2190,6 +2190,19 @@ class ProfileDropTest(unittest.TestCase):
             self.assertEqual(os.fstat(log.fileno()).st_size, 0)
         self.assertTrue(writer.closed)
 
+    def test_drop_notification_never_increments_a_replacement_eventfd(self):
+        counter = os.eventfd(0, os.EFD_NONBLOCK)
+        self.addCleanup(os.close, counter)
+        target = os.dup(counter)
+        self.addCleanup(os.close, target)
+        writer = _writer(mock.Mock(side_effect=BlockingIOError), drops_fd=target)
+        replacement = os.eventfd(7, os.EFD_NONBLOCK)
+        self.addCleanup(os.close, replacement)
+        os.dup2(replacement, target, inheritable=False)
+        writer.write(_profile.encode_span(1, 10, "step"))
+        self.assertEqual(os.eventfd_read(replacement), 7)
+        self.assertTrue(writer.closed)
+
     def test_waiting_for_room_sleeps_on_the_descriptor(self):
         r, w = os.pipe()
         self.addCleanup(os.close, r)

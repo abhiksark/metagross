@@ -164,15 +164,24 @@ def _fd_identity(fd: int):
     return info.st_dev, info.st_ino
 
 
-def _checked_writer(fd, write):
+def _counter_identity(fd: int):
+    """Linux eventfds share an inode, but each live counter has its own ID."""
+    try:
+        with open(f"/proc/self/fdinfo/{fd}", "rb") as info:
+            return next((line for line in info if line.startswith(b"eventfd-id:")), None)
+    except OSError:
+        return None
+
+
+def _checked_writer(fd, write, identify=_fd_identity):
     """Pin and validate the endpoint for each write, including retries."""
-    identity = _fd_identity(fd)
+    identity = identify(fd)
 
     def send(data):
         # Another thread may replace fd between validation and the write.
         pinned = os.dup(fd)
         try:
-            if identity is None or _fd_identity(pinned) != identity:
+            if identity is None or identify(pinned) != identity:
                 raise OSError("profile descriptor replaced")
             write(pinned, data)
         finally:
@@ -230,8 +239,10 @@ class _DropCountWriter:
         self._wait_writable = wait_writable
         self._on_closed = on_closed
         self._no_wait_before = 0.0
-        self._notify_drop = (_checked_writer(drops_fd, os.eventfd_write)
-                             if drops_fd is not None else None)
+        self._notify_drop = None
+        if drops_fd is not None:
+            self._notify_drop = _checked_writer(
+                drops_fd, os.eventfd_write, _counter_identity)
         self.dropped = 0
         self.closed = False
 
@@ -827,14 +838,15 @@ def install(write_fd: int, project_root: str,
     # an EAGAIN on HELLO itself would desync the reader's very first
     # expected seq before anything downstream can recover from it.
     os.set_blocking(write_fd, False)
-    owned = [(fd, _fd_identity(fd)) for fd in (write_fd, drops_fd)
-             if fd is not None]
+    owned = [(write_fd, _fd_identity, _fd_identity(write_fd))]
+    if drops_fd is not None:
+        owned.append((drops_fd, _counter_identity, _counter_identity(drops_fd)))
 
     def close_in_forked_child() -> None:
         # A worker holding the pipe open would delay EOF for its parent.
-        if not all(_fd_identity(fd) == identity for fd, identity in owned):
-            return
-        for fd, _ in owned:
+        for fd, identify, identity in owned:
+            if identity is None or identify(fd) != identity:
+                continue
             try:
                 os.close(fd)
             except OSError:
