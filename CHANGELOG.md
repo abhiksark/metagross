@@ -8,6 +8,8 @@ User-visible changes to Metagross. Versions follow `metagross.__version__`.
   the target script.
 - Profile records and drop notifications stop when a script closes the
   tracer's descriptors and reuses their numbers for its own files.
+- Identical functions defined in different files keep their own source
+  paths and project membership during attribution.
 
 - Python 3.14 is tested. The unit suite now also passes inside a container
   and runs the tracing loop itself, with a real script and a fake ring

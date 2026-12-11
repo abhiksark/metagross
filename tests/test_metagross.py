@@ -2366,6 +2366,24 @@ class ProfileReaderTest(unittest.TestCase):
 
 
 class ProjectFileTest(unittest.TestCase):
+    def test_identical_functions_keep_their_own_source_and_membership(self):
+        def work():
+            pass
+
+        line = work.__code__.co_firstlineno
+        a = work.__code__.replace(co_filename="/p/a.py")
+        b = work.__code__.replace(co_filename="/p/b.py")
+        library = work.__code__.replace(co_filename="/p/site-packages/lib.py")
+        for order in ((a, b, library), (library, b, a)):
+            classifier = _profile._ProjectClassifier("/p")
+            for code in order:
+                with self.subTest(path=code.co_filename):
+                    if code is library:
+                        self.assertIsNone(classifier.metadata(code))
+                    else:
+                        self.assertEqual(classifier.metadata(code),
+                                         ("work", code.co_filename, line))
+
     def test_inside_root(self):
         self.assertTrue(_is_project_file("/p/x/y.py", "/p"))
 

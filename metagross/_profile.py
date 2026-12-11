@@ -718,14 +718,13 @@ _SELF_DIR = os.path.dirname(os.path.realpath(__file__))
 
 
 class _ProjectClassifier:
-    """Cache project membership and static record fields for profile events."""
+    """Cache project membership by source path."""
 
     def __init__(self, project_root: str):
         self.root = os.path.realpath(project_root)
         self.root_prefix = (self.root if self.root.endswith(os.sep)
                             else self.root + os.sep)
         self._path_cache: dict[str, bool] = {}
-        self._code_cache: dict[object, tuple[str, str, int] | None] = {}
 
     def includes(self, path: str) -> bool:
         cached = self._path_cache.get(path)
@@ -747,23 +746,12 @@ class _ProjectClassifier:
         return included
 
     def metadata(self, code) -> tuple[str, str, int] | None:
-        """Return the (func, path, line) key `_FrameEmitter` interns on.
-
-        Cached as plain strings, not pre-encoded bytes: with interning, a
-        repeat frame only ever needs this tuple for the dict lookup, and
-        the utf-8 encode + `_MAX_STR` truncation (in `_encode_frame_def`)
-        runs at most once per unique frame, the first time it is seen.
-        """
-        try:
-            return self._code_cache[code]
-        except KeyError:
-            pass
+        """Return the frame identity for this source file, if included."""
+        # Equal code objects can come from different files. Cache membership
+        # by path and let the emitter intern the resulting frame tuple.
         if not self.includes(code.co_filename):
-            self._code_cache[code] = None
             return None
-        metadata = (code.co_name, code.co_filename, code.co_firstlineno)
-        self._code_cache[code] = metadata
-        return metadata
+        return code.co_name, code.co_filename, code.co_firstlineno
 
 
 _current_emitter: "_FrameEmitter | None" = None

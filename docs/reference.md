@@ -188,10 +188,12 @@ modules and threads started through `threading` are included; threads started
 with the low-level `_thread` module are not profiled, so their calls are
 `<unknown>`.
 
-Attribution follows the interpreter, not object lifetime. Python reports a
-function's return before it releases that function's local variables, so a
-driver call made by a destructor at function exit, such as a free, is
-attributed to the caller.
+Metagross checks project membership by source path. Identical functions in
+different files keep separate source locations.
+
+Python reports a function's return before releasing its local variables.
+Metagross therefore attributes a driver call made by a destructor at
+function exit, such as a free, to the caller.
 
 The target remains behind a startup barrier until every uprobe and uretprobe
 pair is attached for its exact process ID. API calls that occur before any
