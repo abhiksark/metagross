@@ -17,6 +17,8 @@ User-visible changes to Metagross. Versions follow `metagross.__version__`.
 - Failed starts release the files and descriptors they acquired. A probe
   cleanup failure now produces an incomplete summary and preserves the
   script's exit status.
+- Profile capture and dashboard startup support file descriptors above
+  1023. A profile reader error marks the capture incomplete.
 
 - Python 3.14 is tested. The unit suite now also passes inside a container
   and runs the tracing loop itself, with a real script and a fake ring

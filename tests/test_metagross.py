@@ -11,6 +11,7 @@ import http.server
 import mmap
 import os
 import re
+import resource
 import runpy
 import shutil
 import signal
@@ -2119,6 +2120,42 @@ class ProfileDropTest(unittest.TestCase):
             recs += reader.feed(b)
         self.assertEqual(reader.lost_records, 1)
         self.assertIn("gap", [r[0] for r in recs])
+
+
+@unittest.skipUnless(resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1026,
+                     "requires descriptors above the select limit")
+class HighDescriptorTest(unittest.TestCase):
+    def setUp(self):
+        read_fd, write_fd = os.pipe()
+        self.writer = os.fdopen(write_fd, "wb", buffering=0)
+        self.addCleanup(self.writer.close)
+        try:
+            self.reader = fcntl.fcntl(read_fd, fcntl.F_DUPFD_CLOEXEC, 1024)
+        finally:
+            os.close(read_fd)
+        self.addCleanup(os.close, self.reader)
+
+    def test_profile_reader_and_empty_check(self):
+        _reset_seq()
+        reader = _profile.ProfileReader(self.reader)
+        reader.poll()
+        self.assertGreater(reader.drained_ns, 0)
+        def high_dup(fd):
+            return fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 1024)
+
+        with mock.patch("metagross._profile.os.dup", high_dup):
+            reader.start()
+        self.writer.write(_profile.encode_hello(pid=1, start_ns=0))
+        self.writer.write(_encode_frame(_profile.CALL, 7, 100, "run", "/p/a.py", 3))
+        self.writer.write(_profile.encode_end(200))
+        self.writer.close()
+        self.assertEqual(reader.drain_to_eof(time.monotonic() + 2), [
+            ("frame", _profile.CALL, 7, 100, "run", "/p/a.py", 3)])
+        self.assertTrue(reader.at_eof)
+
+    def test_dashboard_readiness_pipe(self):
+        self.writer.write(b"12345\n")
+        self.assertEqual(metagross._read_ready_port(self.reader, 1), 12345)
 
 
 class ProfileReaderTest(unittest.TestCase):
@@ -4871,6 +4908,21 @@ class EventLoopTest(unittest.TestCase):
         self.assertEqual(status, 143)
         self.assertEqual(summary["target"]["exit_status"], 143)
         self.assertIs(signal.getsignal(signal.SIGTERM), before)
+
+    def test_reader_failure_before_hello_marks_capture_incomplete(self):
+        read = os.read
+
+        def fail_reader(fd, size):
+            if threading.current_thread().name == "metagross-profile":
+                raise OSError("profile pipe failed")
+            return read(fd, size)
+
+        with mock.patch("metagross._profile.os.read", side_effect=fail_reader):
+            status, _, summary, stderr = self._run()
+        self.assertEqual(status, 7)
+        self.assertIn("profile pipe failed", stderr)
+        self.assertTrue(summary["capture"]["trace_failed"])
+        self.assertFalse(summary["complete"])
 
     def test_detach_failure_still_reaps_the_script_and_reports_its_status(self):
         before = signal.getsignal(signal.SIGTERM)

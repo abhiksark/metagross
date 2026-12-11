@@ -662,7 +662,8 @@ rendering but lets the target finish and preserves its status. An error in
 the tracer after the script has started does the same: Metagross prints
 `tracing stopped on an error`, removes its probes, lets the script run to its
 end, returns the script's status, and marks the capture incomplete
-(`trace_failed`). A probe cleanup failure also marks the capture incomplete,
+(`trace_failed`). This includes a profile reader failure before the
+first record. A probe cleanup failure also marks the capture incomplete,
 prints a warning, and preserves the script's status.
 The script keeps its profiling hook, and so its overhead,
 until it exits.

@@ -533,6 +533,8 @@ class ProfileReader:
     def __init__(self, fd: int, max_chunks: int = _MAX_QUEUED_CHUNKS,
                  drops_fd: int | None = None):
         self._pipe_fd = fd  # owned by the controller
+        self._poller = select.poll()
+        self._poller.register(fd, select.POLLIN)
         self._drops_fd = drops_fd
         self._q: queue.Queue = queue.Queue(maxsize=max_chunks)
         self._reader = RecordReader()
@@ -563,11 +565,14 @@ class ProfileReader:
         try:
             # Only the controller's event loop should consume SIGINT.
             signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+            # poll objects cannot be shared by concurrent callers.
+            poller = select.poll()
+            poller.register(self._fd, select.POLLIN)
             while True:
                 # Wait without taking the bytes, and raise the flag before
                 # taking them, so `_stream_is_empty` never finds the pipe
                 # empty while a chunk is on its way to the queue.
-                select.select([self._fd], [], [])
+                poller.poll()
                 self._busy = True
                 data = os.read(self._fd, 65536)
                 if not (self._discarding and data):
@@ -575,8 +580,8 @@ class ProfileReader:
                 self._busy = False
                 if not data:
                     break  # EOF: write end closed
-        except OSError:
-            self._q.put(b"")  # surface as EOF; never raise off-thread
+        except Exception as exc:
+            self._q.put(exc)  # report failure even before the first HELLO
         finally:
             try:
                 os.close(self._fd)  # close our own dup only
@@ -602,6 +607,9 @@ class ProfileReader:
                 break
 
     def _consume(self, item) -> list:
+        if isinstance(item, Exception):
+            self.at_eof = True
+            raise OSError(f"profile reader failed: {item}") from item
         if not item:
             self.at_eof = True
             return self._reader.end_of_stream()
@@ -667,11 +675,7 @@ class ProfileReader:
         the thread took from the pipe are behind the flag until they are in
         the queue, and only `poll` empties the queue.
         """
-        try:
-            readable, _, _ = select.select([self._pipe_fd], [], [], 0)
-        except (OSError, ValueError):
-            return False
-        return not readable and not self._busy and self._q.empty()
+        return not self._poller.poll(0) and not self._busy and self._q.empty()
 
     def _has_hidden_drops(self) -> bool:
         """Return whether the target dropped records no later one revealed.

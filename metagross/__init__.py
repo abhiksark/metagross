@@ -669,10 +669,12 @@ def _start_private_dashboard(creds, port: int) -> _Dashboard:
 def _read_ready_port(fd: int, timeout_s: float) -> int | None:
     """Return the port line the runner writes once it listens, or None."""
     data = b""
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
     deadline = time.monotonic() + timeout_s
     while not data.endswith(b"\n") and len(data) < 16:
         remaining = deadline - time.monotonic()
-        if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+        if remaining <= 0 or not poller.poll(remaining * 1000):
             return None
         chunk = os.read(fd, 16)
         if not chunk:
