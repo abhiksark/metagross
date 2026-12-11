@@ -25,6 +25,8 @@ User-visible changes to Metagross. Versions follow `metagross.__version__`.
   closed spans or invalidating a parent task's active span.
 - Reusing a pointer after a missed free replaces its old size in the
   outstanding memory total.
+- A reused function handle loses its previous kernel name when a
+  successful registration cannot resolve the new name.
 
 - Python 3.14 is tested. The unit suite now also passes inside a container
   and runs the tracing loop itself, with a real script and a fake ring

@@ -26,14 +26,16 @@ class KernelRegistry:
     def observe(self, api, ev) -> None:
         if ev.ret != 0 or not ev.out:
             return
-        if api.base == "cuKernelGetFunction":
-            known = self._names.get(ev.args[1])
-            if known:
-                self._names[ev.out] = known
+        if ev.unread:
+            name = None
+        elif api.base == "cuKernelGetFunction":
+            name = self._names.get(ev.args[1])
         else:
             name = ev.name.decode("utf-8", "replace")
-            if name:
-                self._names[ev.out] = name
+        if name:
+            self._names[ev.out] = name
+        else:
+            self._names.pop(ev.out, None)
 
     def name(self, handle: int) -> str | None:
         return self._names.get(handle)

@@ -115,6 +115,22 @@ class KernelRegistryTest(unittest.TestCase):
         reg.observe(_bpf.API_BY_ID[20], _raw(20, args=(0, 0xAAA), out=0xBBB))
         self.assertEqual(reg.name(0xBBB), "gemm")
 
+    def test_unresolved_reassignment_clears_prior_name_only_on_success(self):
+        unread = _raw(18, out=0xF00, name=b"partial")
+        unread.unread = 1
+        for replacement in (_raw(20, args=(0, 0xAAA), out=0xF00),
+                            _raw(19, out=0xF00, name=b""), unread):
+            with self.subTest(api_id=replacement.api_id):
+                reg = _events.KernelRegistry()
+                reg.observe(_bpf.API_BY_ID[18], _raw(18, out=0xF00, name=b"old"))
+                api = _bpf.API_BY_ID[replacement.api_id]
+                replacement.ret = 1
+                reg.observe(api, replacement)
+                self.assertEqual(reg.name(0xF00), "old")
+                replacement.ret = 0
+                reg.observe(api, replacement)
+                self.assertIsNone(reg.name(0xF00))
+
     def test_failed_registration_ignored(self):
         reg = _events.KernelRegistry()
         reg.observe(_bpf.API_BY_ID[18], _raw(18, out=0xF00, name=b"x", ret=1))
