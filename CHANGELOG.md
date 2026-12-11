@@ -23,6 +23,8 @@ User-visible changes to Metagross. Versions follow `metagross.__version__`.
   even with `--no-attribution`. Normal exit codes are preserved.
 - Closing spans out of order clears the affected context without retaining
   closed spans or invalidating a parent task's active span.
+- Reusing a pointer after a missed free replaces its old size in the
+  outstanding memory total.
 
 - Python 3.14 is tested. The unit suite now also passes inside a container
   and runs the tracing loop itself, with a real script and a fake ring

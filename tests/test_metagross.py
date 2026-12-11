@@ -161,6 +161,16 @@ class DescribeTest(unittest.TestCase):
         self.assertEqual(det["bytes"], 4096)
         self.assertEqual(self.allocs.total_bytes, 0)
 
+    def test_reused_pointer_replaces_the_previous_size_after_a_missed_free(self):
+        self.allocs.on_alloc(0x9000, 100)
+        self.allocs.on_alloc(0xA000, 50)
+        self.allocs.on_alloc(0x9000, 200)
+        self.assertEqual(self.allocs.total_bytes, 250)
+        self.assertEqual(self.allocs.on_free(0x9000), 200)
+        self.assertEqual(self.allocs.total_bytes, 50)
+        self.assertEqual(self.allocs.on_free(0xA000), 50)
+        self.assertEqual(self.allocs.total_bytes, 0)
+
     def test_an_unread_argument_is_flagged_in_the_details(self):
         raw = _raw(1, args=(0xF00, 8, 1, 1, 128, 1, 0, 0, 0), ts=1, dur=1)
         raw.unread = 1

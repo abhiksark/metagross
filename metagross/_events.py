@@ -46,8 +46,9 @@ class AllocTracker:
 
     def on_alloc(self, ptr: int, size: int) -> None:
         if ptr:
+            # A reused address can still be present after a missed free.
+            self.total_bytes += size - self._sizes.get(ptr, 0)
             self._sizes[ptr] = size
-            self.total_bytes += size
 
     def on_free(self, ptr: int) -> int | None:
         size = self._sizes.pop(ptr, None)
