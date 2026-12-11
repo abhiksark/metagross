@@ -5279,12 +5279,27 @@ class LiveTraceTest(unittest.TestCase):
     def test_no_bpf_programs_left_behind(self):
         if not shutil.which("bpftool"):
             self.skipTest("bpftool unavailable")
-        before = subprocess.run(["bpftool", "prog", "list"],
-                                capture_output=True, text=True).stdout
-        self._trace_demo()
-        after = subprocess.run(["bpftool", "prog", "list"],
-                               capture_output=True, text=True).stdout
-        self.assertLessEqual(len(after.splitlines()), len(before.splitlines()) + 1)
+        names = {f"{direction}_{api.base}" for api in _bpf.APIS
+                 for direction in ("enter", "exit")}
+        names |= {name[:15] for name in names}  # kernel object name limit
+
+        def probe_ids():
+            result = subprocess.run(["bpftool", "-j", "prog", "show"],
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            programs = json.loads(result.stdout)
+            self.assertIsInstance(programs, list)
+            return {program["id"] for program in programs
+                    if program.get("name") in names}
+
+        before = probe_ids()
+        proc, records = self._trace_demo()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("probe cleanup failed", proc.stderr)
+        self.assertIn("vec_add ok", proc.stdout)
+        self.assertTrue(any(row["api"] == "cuLaunchKernel" and row["kernel"] == "vec_add"
+                            for row in records), "missing cuLaunchKernel for vec_add")
+        self.assertEqual(probe_ids() - before, set())
 
     def test_direct_dashboard_delivery_is_fileless_and_preserves_target_io(self):
         token = "live-dashboard-token-" + ("x" * 32)
@@ -5401,6 +5416,41 @@ class LiveTraceTest(unittest.TestCase):
         self.assertNotIn(receiver_token, proc.stderr)
         self.assertNotIn(wrong_token, proc.stderr)
         self.assertEqual(state.payload()["status"], "WAITING")
+
+
+class ProbeCleanupCheckTest(unittest.TestCase):
+    """Exercise the live cleanup assertion without loading probes."""
+
+    def _check(self, before, after, *, demo_status=0, captured=True):
+        case = LiveTraceTest("test_no_bpf_programs_left_behind")
+        demo = subprocess.CompletedProcess([], demo_status, "vec_add ok", "demo failed")
+        rows = [{"api": "cuLaunchKernel", "kernel": "vec_add"}] if captured else []
+        with mock.patch.object(shutil, "which", return_value="bpftool"), \
+                mock.patch.object(subprocess, "run", side_effect=[before, after]), \
+                mock.patch.object(case, "_trace_demo", return_value=(demo, rows)):
+            case.test_no_bpf_programs_left_behind()
+
+    @staticmethod
+    def _listing(*programs):
+        return subprocess.CompletedProcess([], 0, json.dumps(programs), "")
+
+    def test_listing_and_demo_must_succeed(self):
+        failed = subprocess.CompletedProcess([], 1, "", "cannot list programs")
+        empty = self._listing()
+        for before, after in ((failed, empty), (empty, failed)):
+            with self.assertRaisesRegex(AssertionError, "cannot list programs"):
+                self._check(before, after)
+        with self.assertRaisesRegex(AssertionError, "demo failed"):
+            self._check(empty, empty, demo_status=1)
+        with self.assertRaisesRegex(AssertionError, "cuLaunchKernel"):
+            self._check(empty, empty, captured=False)
+
+    def test_new_probe_id_fails_even_if_another_program_disappears(self):
+        before = self._listing({"name": "enter_cuLaunchK", "id": 12})
+        after = self._listing({"name": "exit_cuLaunchKe", "id": 13})
+        with self.assertRaisesRegex(AssertionError, "13"):
+            self._check(before, after)
+        self._check(before, self._listing({"name": "unrelated", "id": 14}))
 
 
 def _torch_available():
