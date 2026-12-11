@@ -56,6 +56,60 @@ def _record(**changes):
 
 
 class ViewerModelTest(unittest.TestCase):
+    def test_final_memory_uses_return_order_even_when_rows_arrive_later(self):
+        # Thread B starts allocating before A frees the pointer, then
+        # returns after the free. The entry-ordered free row appears last.
+        rows = [
+            _record(api="cuMemAlloc", tid=1, details={"gpu_total": 100}),
+            _record(api="cuMemAlloc", tid=2, details={"gpu_total": 200}),
+            _record(api="cuMemFree", tid=1, details={"gpu_total": 0}),
+        ]
+        summary = {"schema_version": 1, "complete": True,
+                   "capture": {"events": 3},
+                   "memory": {"observed_outstanding_bytes": 200}}
+        for summary_first in (False, True):
+            with self.subTest(summary_first=summary_first):
+                model = _viewer.TraceModel()
+                if summary_first:
+                    model.load_summary(summary)
+                    self.assertEqual(model.observed_outstanding_bytes, 0)
+                for record in rows:
+                    model.observe(_viewer.parse_event(record))
+                if not summary_first:
+                    model.load_summary(summary)
+                self.assertEqual(model.observed_outstanding_bytes, 200)
+                self.assertEqual(model.observed_peak_bytes, 200)
+                self.assertIn("Outstanding 200B", "\n".join(_viewer.render_snapshot(model)))
+                model.observe(_viewer.parse_event(_record()))
+                self.assertEqual(model.observed_outstanding_bytes, 0)
+                model.clear_summary()
+                self.assertEqual(model.observed_outstanding_bytes, 0)
+
+    def test_invalid_or_unrelated_memory_summary_keeps_the_latest_sample(self):
+        model = _viewer.TraceModel()
+        model.observe(_viewer.parse_event(_record(details={"gpu_total": 4})))
+        for value in (None, -1, 1 << 63, True, "10"):
+            model.load_summary({"schema_version": 1, "capture": {"events": 1},
+                                "memory": {"observed_outstanding_bytes": value}})
+            self.assertEqual(model.observed_outstanding_bytes, 4)
+        model.load_summary({"schema_version": 1, "capture": {"events": 1},
+                            "target": {"pid": 999},
+                            "memory": {"observed_outstanding_bytes": 7}})
+        self.assertEqual(model.observed_outstanding_bytes, 4)
+
+    def test_summary_can_include_peak_from_missing_dashboard_rows(self):
+        model = _viewer.TraceModel()
+        model.observe(_viewer.parse_event(_record(details={"gpu_total": 4})))
+        model.load_summary({"schema_version": 1, "complete": False,
+                            "capture": {"events": 2, "delivery_dropped": 1},
+                            "memory": {"observed_peak_bytes": 12,
+                                       "observed_outstanding_bytes": 12}})
+        self.assertEqual(model.status, "INCOMPLETE")
+        self.assertEqual(model.observed_peak_bytes, 12)
+        model.clear_summary()
+        self.assertEqual(model.observed_peak_bytes, 4)
+        self.assertEqual(model.observed_outstanding_bytes, 4)
+
     def test_parse_and_aggregate_events(self):
         model = _viewer.TraceModel(recent_limit=2)
         records = [

@@ -94,8 +94,8 @@ class TraceModel:
     total_api_duration_ns: int = 0
     synchronization_duration_ns: int = 0
     successful_copy_bytes: int = 0
-    observed_peak_bytes: int = 0
-    observed_outstanding_bytes: int = 0
+    _sample_peak: int = 0
+    _last_gpu_total: int = 0
     first_timestamp: str | None = None
     last_timestamp: str | None = None
     summary: dict | None = None
@@ -160,11 +160,32 @@ class TraceModel:
                 self.successful_copy_bytes += copied
         gpu_total = event.details.get("gpu_total")
         if _is_bounded_int(gpu_total) and gpu_total >= 0:
-            self.observed_outstanding_bytes = gpu_total
-            self.observed_peak_bytes = max(self.observed_peak_bytes, gpu_total)
+            self._last_gpu_total = gpu_total
+            self._sample_peak = max(self._sample_peak, gpu_total)
             self.memory_samples.append((event.timestamp, gpu_total))
         if self.summary_expected_events is not None:
             self.summary_mismatch = self.summary_expected_events != self.events
+
+    def _final_memory(self, name: str, fallback: int) -> int:
+        # Rows follow call entry time. Only the controller sees all returns
+        # in order. Recheck the match as rows and summaries arrive separately.
+        if self.summary is None or self.summary_mismatch:
+            return fallback
+        target = self.summary.get("target")
+        if isinstance(target, dict) and "pid" in target and self.recent:
+            if target["pid"] != self.recent[-1].pid:
+                return fallback
+        memory = self.summary.get("memory")
+        value = memory.get(name) if isinstance(memory, dict) else None
+        return value if _is_bounded_int(value) and value >= 0 else fallback
+
+    @property
+    def observed_outstanding_bytes(self) -> int:
+        return self._final_memory("observed_outstanding_bytes", self._last_gpu_total)
+
+    @property
+    def observed_peak_bytes(self) -> int:
+        return self._final_memory("observed_peak_bytes", self._sample_peak)
 
     def clear_summary(self) -> None:
         self.summary = None

@@ -523,6 +523,10 @@ outstanding when the call returned; it is not a measurement of all memory
 owned by a framework or process. Calls are counted in the order they
 returned, and rows are written by entry time, so with allocations and frees
 on several threads `gpu_total` need not rise and fall row by row.
+The viewers use the matching summary for final outstanding and peak bytes.
+Until a summary matches the event count and, when present, the target PID,
+the outstanding figure is the latest row's sample. Overlapping calls can
+make that sample differ from the final total.
 
 ## Overhead and limits
 

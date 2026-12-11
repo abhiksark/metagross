@@ -10,6 +10,8 @@ User-visible changes to Metagross. Versions follow `metagross.__version__`.
   tracer's descriptors and reuses their numbers for its own files.
 - Identical functions defined in different files keep their own source
   paths and project membership during attribution.
+- Viewers use the final memory totals from a matching summary when
+  allocations and frees overlap across threads.
 
 - Python 3.14 is tested. The unit suite now also passes inside a container
   and runs the tracing loop itself, with a real script and a fake ring
