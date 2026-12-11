@@ -56,6 +56,22 @@ def _record(**changes):
 
 
 class ViewerModelTest(unittest.TestCase):
+    def test_literal_span_before_or_after_the_limit(self):
+        for early in (True, False):
+            with self.subTest(early=early):
+                model = _viewer.TraceModel()
+                for i in range(4096):
+                    name = "<other>" if early and i == 0 else f"step-{i}"
+                    model.observe(_viewer.ViewerEvent(**_record(span=name)))
+                for name in ("late", "<other>", "later"):
+                    model.observe(_viewer.ViewerEvent(**_record(span=name)))
+                self.assertEqual(len(model.spans), 4097)
+                if early:
+                    self.assertEqual(model.spans["<other>"].count, 2)
+                    self.assertEqual(model.spans["<other 2>"].count, 2)
+                else:
+                    self.assertEqual(model.spans["<other>"].count, 3)
+
     def test_final_memory_uses_return_order_even_when_rows_arrive_later(self):
         # Thread B starts allocating before A frees the pointer, then
         # returns after the free. The entry-ordered free row appears last.

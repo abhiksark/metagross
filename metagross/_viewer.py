@@ -16,16 +16,14 @@ import sys
 import unicodedata
 from pathlib import Path
 
+from metagross._groups import Groups
+
 
 _MAX_LINE_BYTES = 1 << 20
 _MAX_SUMMARY_BYTES = 4 << 20
 _MAX_TEXT = 1024  # a kernel name is at most 1,023 bytes in the trace
 _MAX_DETAIL_TEXT = 200
 _MAX_DETAILS = 32
-_MAX_APIS = 512
-_MAX_FUNCTIONS = 4096
-_MAX_KERNELS = 4096
-_MAX_SPANS = 4096
 _SNAPSHOT_RECENT_ROWS = 8
 _MAX_MEMORY_SAMPLES = 2000
 _MAX_RECENT = 10_000
@@ -109,19 +107,10 @@ class TraceModel:
         self.memory_samples: collections.deque[tuple[str, int]] = collections.deque(
             maxlen=_MAX_MEMORY_SAMPLES
         )
-        self.apis: dict[str, Aggregate] = {}
-        self.functions: dict[tuple[str, str, int], Aggregate] = {}
-        self.kernels: dict[str, Aggregate] = {}
-        self.spans: dict[str, Aggregate] = {}
-
-    @staticmethod
-    def _group(groups: dict, key, limit: int, overflow_key) -> Aggregate:
-        aggregate = groups.get(key)
-        if aggregate is not None:
-            return aggregate
-        if len(groups) >= limit:
-            key = overflow_key
-        return groups.setdefault(key, Aggregate())
+        self.apis = Groups(Aggregate, limit=512)
+        self.functions = Groups(Aggregate)
+        self.kernels = Groups(Aggregate)
+        self.spans = Groups(Aggregate)
 
     def observe(self, event: ViewerEvent) -> None:
         self.events += 1
@@ -132,21 +121,14 @@ class TraceModel:
         self.last_timestamp = event.timestamp
         self.recent.append(event)
 
-        self._group(self.apis, event.api, _MAX_APIS, "<other>").observe(event)
+        self.apis.observe(event.api, event)
         if event.function is not None:
             function_key = (event.function, event.file or "", event.line or 0)
-            self._group(
-                self.functions,
-                function_key,
-                _MAX_FUNCTIONS,
-                ("<other>", "", 0),
-            ).observe(event)
+            self.functions.observe(function_key, event)
         if event.kernel is not None:
-            self._group(self.kernels, event.kernel, _MAX_KERNELS, "<other>").observe(
-                event
-            )
+            self.kernels.observe(event.kernel, event)
         if event.span is not None:
-            self._group(self.spans, event.span, _MAX_SPANS, "<other>").observe(event)
+            self.spans.observe(event.span, event)
 
         if event.api in (
             "cuStreamSynchronize",

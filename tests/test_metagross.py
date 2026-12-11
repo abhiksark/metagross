@@ -341,6 +341,30 @@ class CaptureStatsTest(unittest.TestCase):
         self.assertEqual(counts.get("<other>"), 3)
         self.assertEqual(counts.get("step-4095"), 2)
         self.assertNotIn("step-4096", counts)
+        self.assertTrue(snapshot["top_spans"][0]["overflow"])
+
+    def test_user_span_named_other_is_distinct_from_overflow(self):
+        joiner = _events.Joiner()
+        stats = _events.CaptureStats()
+        raw = _raw(15, args=(0x77,), dur=10)
+
+        def observe(name):
+            stats.observe(joiner.enrich(_events.AttributedEvent(
+                raw, _bpf.API_BY_ID[15], None, span=name)))
+
+        observe("<other>")
+        observe("<other 2>")
+        for i in range(4094):
+            observe(f"step-{i}")
+        for name in ("new", "new", "<other>", "also new"):
+            observe(name)
+        rows = stats.snapshot(
+            lost_events=0, dropped_nested_calls=0, render_failed=False,
+            observed_outstanding_bytes=0)["top_spans"]
+        self.assertEqual((rows[0]["span"], rows[0]["count"]), ("<other 3>", 3))
+        self.assertTrue(rows[0]["overflow"])
+        self.assertEqual((rows[1]["span"], rows[1]["count"]), ("<other>", 2))
+        self.assertNotIn("overflow", rows[1])
 
     def test_loss_or_render_failure_marks_snapshot_incomplete(self):
         stats = _events.CaptureStats()

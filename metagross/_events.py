@@ -14,6 +14,7 @@ import time
 import unicodedata
 
 from metagross import _bpf, _viewer, MetagrossError
+from metagross._groups import Groups
 
 
 _UNSET = object()
@@ -514,11 +515,6 @@ class _Aggregate:
         }
 
 
-# The same limit and overflow row as the viewer's span table.
-_MAX_SPANS = 4096
-_OTHER_SPANS = "<other>"
-
-
 class CaptureStats:
     """Aggregate enriched events without changing event rendering."""
 
@@ -533,7 +529,7 @@ class CaptureStats:
         self._api: dict[str, _Aggregate] = {}
         self._function: dict[tuple[str, str, int], _Aggregate] = {}
         self._kernel: dict[str, _Aggregate] = {}
-        self._span: dict[str, _Aggregate] = {}
+        self._span = Groups(_Aggregate)
         self._copy_bytes: dict[str, int] = {}
 
     def observe(self, event: EnrichedEvent) -> None:
@@ -563,24 +559,16 @@ class CaptureStats:
         if event.kernel is not None and not event.kernel.startswith("kernel@"):
             self._kernel.setdefault(event.kernel, _Aggregate()).observe(event)
         if event.span is not None:
-            # The script chooses span names and may make one per step.
-            span = event.span
-            if span not in self._span and len(self._span) >= _MAX_SPANS:
-                span = _OTHER_SPANS
-            self._span.setdefault(span, _Aggregate()).observe(event)
+            self._span.observe(event.span, event)
 
     @staticmethod
     def _top_rows(groups: dict, field_names: tuple[str, ...]) -> list[dict]:
-        ordered = sorted(
-            groups.items(),
-            key=lambda item: (
-                -item[1].count, -item[1].total_duration_ns, item[0]
-            ),
-        )
         rows = []
-        for key, aggregate in ordered[:20]:
+        for key, aggregate in _viewer._top(groups, 20):
             values = key if isinstance(key, tuple) else (key,)
             row = dict(zip(field_names, values))
+            if isinstance(groups, Groups) and aggregate is groups.overflow:
+                row["overflow"] = True
             row.update(aggregate.fields())
             rows.append(row)
         return rows

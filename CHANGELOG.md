@@ -27,6 +27,8 @@ User-visible changes to Metagross. Versions follow `metagross.__version__`.
   outstanding memory total.
 - A reused function handle loses its previous kernel name when a
   successful registration cannot resolve the new name.
+- A span named `<other>` keeps its own counts when the summary or viewer
+  reaches its group limit. Summary overflow rows include `"overflow": true`.
 
 - Python 3.14 is tested. The unit suite now also passes inside a container
   and runs the tracing loop itself, with a real script and a fake ring
