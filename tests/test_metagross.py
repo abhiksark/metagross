@@ -366,6 +366,35 @@ class CaptureStatsTest(unittest.TestCase):
         self.assertEqual((rows[1]["span"], rows[1]["count"]), ("<other>", 2))
         self.assertNotIn("overflow", rows[1])
 
+    def test_bounded_kernel_and_function_tables_preserve_counts(self):
+        stats = _events.CaptureStats()
+        raw = _raw(1, dur=10)
+
+        def launch(index):
+            name = f"work-{index}" if index else "<other>"
+            frame = _events.FrameInfo(name, "/p/model.py", index + 1)
+            stats.observe(_events.EnrichedEvent(
+                raw, _bpf.API_BY_ID[1], frame, name, {}))
+
+        for index in range(4099):
+            launch(index)
+        launch(0)
+        for groups in (stats._function, stats._kernel):
+            self.assertEqual(len(groups), 4097)
+            self.assertEqual(sum(row.count for row in groups.values()), 4100)
+        summary = stats.snapshot(
+            lost_events=0, dropped_nested_calls=0, render_failed=False,
+            observed_outstanding_bytes=0)
+        self.assertTrue(summary["complete"])
+        for category in ("function", "kernel"):
+            rows = summary[f"top_{category}s"]
+            self.assertEqual(len(rows), 20)
+            self.assertTrue(rows[0]["overflow"])
+            self.assertEqual(rows[0][category], "<other 2>")
+            self.assertEqual(rows[0]["count"], 3)
+            self.assertEqual(rows[0]["total_duration_ns"], 30)
+            self.assertEqual((rows[1][category], rows[1]["count"]), ("<other>", 2))
+
     def test_loss_or_render_failure_marks_snapshot_incomplete(self):
         stats = _events.CaptureStats()
         snapshot = stats.snapshot(

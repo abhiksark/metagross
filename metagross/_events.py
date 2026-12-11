@@ -527,8 +527,8 @@ class CaptureStats:
         self.successful_allocation_bytes = 0
         self.observed_peak_bytes = 0
         self._api: dict[str, _Aggregate] = {}
-        self._function: dict[tuple[str, str, int], _Aggregate] = {}
-        self._kernel: dict[str, _Aggregate] = {}
+        self._function = Groups(_Aggregate)
+        self._kernel = Groups(_Aggregate)
         self._span = Groups(_Aggregate)
         self._copy_bytes: dict[str, int] = {}
 
@@ -555,19 +555,19 @@ class CaptureStats:
             function_key = (
                 event.frame.function, event.frame.file, event.frame.line
             )
-            self._function.setdefault(function_key, _Aggregate()).observe(event)
+            self._function.observe(function_key, event)
         if event.kernel is not None and not event.kernel.startswith("kernel@"):
-            self._kernel.setdefault(event.kernel, _Aggregate()).observe(event)
+            self._kernel.observe(event.kernel, event)
         if event.span is not None:
             self._span.observe(event.span, event)
 
     @staticmethod
-    def _top_rows(groups: dict, field_names: tuple[str, ...]) -> list[dict]:
+    def _top_rows(groups: Groups, field_names: tuple[str, ...]) -> list[dict]:
         rows = []
         for key, aggregate in _viewer._top(groups, 20):
             values = key if isinstance(key, tuple) else (key,)
             row = dict(zip(field_names, values))
-            if isinstance(groups, Groups) and aggregate is groups.overflow:
+            if aggregate is groups.overflow:
                 row["overflow"] = True
             row.update(aggregate.fields())
             rows.append(row)

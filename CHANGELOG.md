@@ -29,6 +29,8 @@ User-visible changes to Metagross. Versions follow `metagross.__version__`.
   successful registration cannot resolve the new name.
 - A span named `<other>` keeps its own counts when the summary or viewer
   reaches its group limit. Summary overflow rows include `"overflow": true`.
+- Summary memory for function and kernel rankings is bounded. Each list
+  keeps 4,096 distinct groups and counts further groups together.
 
 - Python 3.14 is tested. The unit suite now also passes inside a container
   and runs the tracing loop itself, with a real script and a fake ring
