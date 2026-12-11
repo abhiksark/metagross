@@ -451,6 +451,8 @@ Clipped timeline labels expose their full event summary on pointer hover or
 keyboard focus. Events View rows support Enter and Space selection; narrow
 layouts keep report and refresh controls visible while containing timeline and
 table scrolling within their panels.
+Pause freezes the displayed capture while the server keeps receiving events.
+Resume requests the latest state and ignores any earlier pending response.
 Timeline bars show observed CPU-side CUDA API call duration; they do not claim
 GPU kernel execution timing. Stop the server with Ctrl-C.
 

@@ -1223,6 +1223,69 @@ class WebDashboardTest(unittest.TestCase):
         self.assertEqual(body, {"error": "unauthorized"})
         self.assertEqual(state.payload()["trace_name"], "private-trace.py")
 
+    def _run_poll_scenario(self, actions):
+        # Control both the fetch and JSON promises while running the shipped JS.
+        harness = r"""
+const assert = require("node:assert/strict");
+const requests = [], timers = new Set(), elements = new Map();
+const makeElement = () => ({
+  style: {}, append() {}, replaceChildren() {}, setAttribute() {},
+  addEventListener(name, callback) { this[name] = callback; }
+});
+function element(id) {
+  if (!elements.has(id)) elements.set(id, makeElement());
+  return elements.get(id);
+}
+const tick = () => new Promise(setImmediate);
+const payload = (status, events) => ({
+  status, metrics: {events}, timeline: {events: [], span_ns: 1},
+  top_apis: [], top_kernels: [], top_functions: [], memory_samples: []
+});
+const pause = () => element("pause-button").click();
+require("node:vm").runInNewContext(require("node:fs").readFileSync(0, "utf8"), {
+  URLSearchParams, requestAnimationFrame() {},
+  document: {getElementById: element, querySelectorAll: () => [], createElement: makeElement},
+  window: {
+    location: {hash: ""}, sessionStorage: {getItem: () => "token"},
+    addEventListener() {},
+    setTimeout(fn) { const timer = {fn}; timers.add(timer); return timer; },
+    clearTimeout(timer) { timers.delete(timer); }
+  },
+  fetch: () => new Promise((resolve, reject) => requests.push({resolve, reject}))
+});
+(async () => {
+"""
+        result = subprocess.run(
+            [shutil.which("node"), "-e", harness + actions + "\n})();"],
+            input=_web._APP_JS.decode(), capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "browser-script check needs Node.js")
+    def test_resume_ignores_older_dashboard_responses_and_errors(self):
+        self._run_poll_scenario(r"""
+  let finish;
+  requests[0].resolve({ok: true, json: () => new Promise(resolve => { finish = resolve; })});
+  await tick();
+  pause();
+  pause();
+  requests[1].resolve({ok: true, json: () => payload("COMPLETE", 3)});
+  await tick();
+  assert.equal(element("status-text").textContent, "COMPLETE");
+  finish(payload("LIVE", 1));
+  await tick();
+  assert.equal(element("status-text").textContent, "COMPLETE");
+  assert.equal(element("metric-events").textContent, "3");
+  assert.equal(timers.size, 1);
+  const timer = [...timers][0];
+  timers.delete(timer);
+  timer.fn();
+  pause();
+  requests[2].reject(Error("late failure"));
+  await tick();
+  assert.equal(element("status-text").textContent, "COMPLETE");
+  assert.equal(timers.size, 0);
+""")
+
     @unittest.skipUnless(shutil.which("node"), "browser-script check needs Node.js")
     def test_browser_fragment_bootstrap_refresh_and_single_bearer(self):
         # Execute the shipped script; deleting cleanup/storage/headers must fail.

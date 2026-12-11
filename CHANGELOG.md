@@ -31,6 +31,8 @@ User-visible changes to Metagross. Versions follow `metagross.__version__`.
   reaches its group limit. Summary overflow rows include `"overflow": true`.
 - Summary memory for function and kernel rankings is bounded. Each list
   keeps 4,096 distinct groups and counts further groups together.
+- Pausing and resuming the web dashboard no longer lets a delayed response
+  overwrite the latest capture or schedule a second refresh timer.
 
 - Python 3.14 is tested. The unit suite now also passes inside a container
   and runs the tracing loop itself, with a real script and a fake ring

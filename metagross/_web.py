@@ -850,6 +850,7 @@ _APP_JS = rb"""(() => {
   const activeFamilies = new Set(["launch", "copy", "memory", "sync", "other"]);
   let paused = false;
   let timer = null;
+  let requestId = 0;
   let refreshMs = 200;
   let latest = null;
   let zoom = 1;
@@ -1288,6 +1289,7 @@ _APP_JS = rb"""(() => {
   }
 
   async function poll() {
+    const id = ++requestId;
     if (timer) window.clearTimeout(timer);
     try {
       if (!viewerToken) throw tokenError("This tab has no viewer token. Open the full private URL printed in the terminal, including #viewer_token=, or paste it below. Session storage must be enabled.");
@@ -1297,11 +1299,12 @@ _APP_JS = rb"""(() => {
       });
       if (response.status === 401) throw tokenError("The viewer token is not current. Paste the private URL printed by the running dashboard below.");
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      render(await response.json());
+      const data = await response.json();
+      if (id === requestId) render(data);
     } catch (error) {
-      showConnectionError(error);
+      if (id === requestId) showConnectionError(error);
     } finally {
-      if (!paused) timer = window.setTimeout(poll, refreshMs);
+      if (id === requestId && !paused) timer = window.setTimeout(poll, refreshMs);
     }
   }
 
@@ -1335,8 +1338,12 @@ _APP_JS = rb"""(() => {
     paused = !paused;
     pauseButton.textContent = paused ? "Resume" : "Pause";
     pauseButton.setAttribute("aria-pressed", String(paused));
-    if (paused && timer) window.clearTimeout(timer);
-    if (!paused) poll();
+    if (paused) {
+      ++requestId;  // Ignore responses still in flight.
+      if (timer) window.clearTimeout(timer);
+    } else {
+      poll();
+    }
   });
   byId("token-form").addEventListener("submit", (event) => {
     event.preventDefault();
