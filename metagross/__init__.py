@@ -576,8 +576,8 @@ def _child_main(
         "from metagross._target import main; del sys.path[0]; main()"
     )
     # Only this exec inherits the profile pipe and the drop counter. The
-    # runner restores CLOEXEC before running target code so target
-    # descendants cannot retain them.
+    # runner restores CLOEXEC on the pipe and closes the counter descriptor
+    # before running target code.
     os.set_inheritable(profile_w, True)
     os.set_inheritable(drops_fd, True)
     interpreter_args = subprocess._args_from_interpreter_flags()
@@ -782,6 +782,8 @@ def _fork_target(cfg, script, creds, startup):
     """Fork the waiting target and register each resource as it opens."""
     import socket
 
+    from metagross import _profile
+
     with contextlib.ExitStack() as child_ends:
         profile_r, profile_w = os.pipe()
         startup.callback(os.close, profile_r)
@@ -789,7 +791,7 @@ def _fork_target(cfg, script, creds, startup):
         barrier, child_barrier = socket.socketpair()
         startup.enter_context(barrier)
         child_ends.enter_context(child_barrier)
-        drops_fd = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
+        drops_fd = _profile.create_drop_counter()
         startup.callback(os.close, drops_fd)
         # A larger pipe reduces the chance of dropped profile records.
         with contextlib.suppress(OSError):

@@ -910,19 +910,21 @@ loads BPF programs and attaches probes; the target runs as the validated sudo
 caller, or as root only with `--allow-root-target`. The child drops credentials
 and sets `no_new_privs` before entering a fresh interpreter with the same PID,
 so the target and its descendants cannot gain privileges through setuid
-programs: a script that runs `sudo` works bare but fails under Metagross. Its two tracer
-descriptors are moved to high descriptor numbers and marked close-on-exec
-before target code runs; controller descriptors do not intentionally cross
-into target code. A script that closes them, for example by closing every
-descriptor it inherited, ends attribution for the rest of the run: the
-profiling hook removes itself, later calls are `<unknown>`, and the capture is
-marked incomplete. Before writing a record or notifying the controller of a
-drop, the hook duplicates the descriptor and checks the duplicate against
-the original channel. For drop notifications it checks the Linux
-`eventfd-id` in `/proc/self/fdinfo`, since distinct counters share an inode.
-It stops if the destination cannot be verified or no spare descriptor is
-available. Arguments remain unchanged. The
-bootstrap removes the producer token before the target can inspect its environment.
+programs. A script that runs `sudo` works bare but fails under Metagross.
+Before target code runs, the runner moves the profile pipe to a high
+descriptor number and marks it close-on-exec. It maps a fixed-size loss
+counter shared with the controller and closes the counter descriptor.
+Arguments remain unchanged. The bootstrap removes the producer token
+before the target can inspect its environment.
+
+Before writing a profile record, the hook duplicates the pipe descriptor
+and checks that the duplicate still refers to the original pipe. If the
+script closes or replaces the pipe, or has no spare descriptor for the
+duplicate, profiling stops for the rest of the run. The shared counter
+reports the failure without opening a file or writing to a reused
+descriptor. The controller discards the previous Python caller and span
+while the script is still running. Later calls have unknown attribution
+and the final summary marks the capture incomplete.
 
 `python -m` puts the working directory first on Python's import path, and the
 interpreter imports some of its own modules from there (`types`, and `runpy` on

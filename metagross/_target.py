@@ -34,11 +34,12 @@ def main() -> None:
     """Install attribution and execute the script in the fresh interpreter."""
     profile_fd, drops_fd, project_root, attribution, script = sys.argv[1:6]
     profile_fd = _move_out_of_reach(int(profile_fd))
-    drops_fd = _move_out_of_reach(int(drops_fd))
+    counter = _profile.map_drop_counter(int(drops_fd)) if attribution == "1" else None
+    os.close(int(drops_fd))
     os.environ.pop("METAGROSS_DASHBOARD_TOKEN", None)
     sys.argv = [script, *sys.argv[6:]]
     sys.path[0] = os.path.dirname(script)
-    _profile.install(profile_fd, project_root, drops_fd, attribution=attribution == "1")
+    _profile.install(profile_fd, project_root, counter, attribution=attribution == "1")
     with open(script, "rb") as source:
         code = compile(source.read(), script, "exec")
     target = types.ModuleType("__main__")

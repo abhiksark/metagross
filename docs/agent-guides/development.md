@@ -66,14 +66,14 @@ predictable, and diagnosable. Favor a boring core over clever tracing magic.
   be complete, numeric where expected, and match passwd data.
 - Drop the target to the invoking sudo user when valid metadata is available.
 - Preserve `HOME`, `USER`, and `LOGNAME` for the dropped user.
-- The profile write descriptor and the drop-counter eventfd cross the single
-  exec into the private runner. Move them to high numbers and restore
-  close-on-exec there before target code runs; target exec descendants must
-  not inherit them. Other controller descriptors remain close-on-exec.
-- The numbers belong to the target's process, which may close and reuse them.
-  The writer must stop for good on any write error other than a full pipe and
-  when the numbers no longer name the tracer's files, and the fork handler
-  must close them only while they still do.
+- The profile pipe and fixed-size drop counter cross the single exec into
+  the private runner. Before target code runs, move the pipe to a high
+  descriptor number, restore close-on-exec, map the counter and close its
+  descriptor. Other controller descriptors remain close-on-exec.
+- The target may close and reuse the pipe number. Verify its identity
+  before writing and before closing it in a forked child. Stop writing on
+  any error other than a full pipe. Report that failure through the shared
+  counter even when no spare descriptor is available.
 - Maintain the startup barrier: the child must not execute target code until the
   parent has attached every required uprobe/uretprobe to the exact child PID and
   any explicitly requested dashboard has acknowledged capture start.

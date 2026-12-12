@@ -34,7 +34,7 @@ class TargetExecutionTest(unittest.TestCase):
         barrier, child_barrier = socket.socketpair()
         self.addCleanup(barrier.close)
         barrier.settimeout(5)
-        drops_fd = os.eventfd(0, os.EFD_NONBLOCK)
+        drops_fd = _profile.create_drop_counter()
         self.addCleanup(os.close, drops_fd)
         code = (
             "import os, sys, atexit, builtins, socket\n"
@@ -165,15 +165,12 @@ class TargetExecutionTest(unittest.TestCase):
                 self.assertEqual(log.read(), b"ok")
 
     def _tracer_descriptors(self, *, setup="", exec_child=False):
-        # The interpreter can open unrelated files. Identify our fixture
-        # before exec, including the eventfd ID because eventfds share an inode.
+        # The interpreter can open unrelated files. Identify ours before exec.
         identify = """
 import os, json, resource
 def identity(fd):
     stat = os.fstat(fd)
-    with open(f"/proc/self/fdinfo/{fd}") as info:
-        counter = next((s for s in info if s.startswith("eventfd-id:")), None)
-    return [stat.st_dev, stat.st_ino, counter]
+    return [stat.st_dev, stat.st_ino]
 """
         setup += identify + """
 os.environ["TEST_TRACER_IDS"] = json.dumps([identity(profile_fd), identity(drops_fd)])
@@ -201,7 +198,8 @@ print(json.dumps([resource.getrlimit(resource.RLIMIT_NOFILE)[0], found]), flush=
         self.assertEqual(code, 0, stderr)
         target, *children = map(json.loads, stdout.splitlines())
         limit, descriptors = target
-        self.assertCountEqual([index for index, _, _ in descriptors], [0, 1])
+        # The counter is mapped and its descriptor closed before target code.
+        self.assertEqual([index for index, _, _ in descriptors], [0])
         if exec_child:
             self.assertEqual(len(children), 1)
             self.assertEqual(children[0][1], [])

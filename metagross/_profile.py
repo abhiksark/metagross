@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import atexit
 import contextvars
+import ctypes as ct
+import fcntl
+import mmap
 import os
 import queue
 import select
@@ -12,6 +15,7 @@ import struct
 import sys
 import threading
 import time
+import weakref
 
 # Frame "kind" values used by FrameTimeline.on_record and everywhere a
 # decoded frame record is consumed. They are not the wire rtype (see below),
@@ -37,6 +41,13 @@ _WIRE_VERSION = 4
 _SEQ_MOD = 2**32
 _MAX_STR = 500
 _MAX_FRAMES = 1 << 16  # distinct frames the controller keeps per capture
+_COUNTER_SIZE = ct.sizeof(ct.c_uint64)
+# Linux ABI values for Python builds made with older headers.
+_MFD_CLOEXEC = 0x0001
+_MFD_ALLOW_SEALING = 0x0002
+_F_ADD_SEALS = 1033
+_F_SEAL_SHRINK = 0x0002
+_F_SEAL_GROW = 0x0004
 _MAX_QUEUED_CHUNKS = 256  # 64 KiB reads the controller may fall behind by
 _POLL_CHUNKS = 8  # 64 KiB reads decoded per call, so the caller's loop keeps turning
 _MUST_DELIVER_TIMEOUT_S = 1.0  # wait on a full pipe for a record that must arrive
@@ -164,24 +175,54 @@ def _fd_identity(fd: int):
     return info.st_dev, info.st_ino
 
 
-def _counter_identity(fd: int):
-    """Linux eventfds share an inode, but each live counter has its own ID."""
+def create_drop_counter() -> int:
+    """Create a fixed-size counter shared across the target's exec."""
+    flags = _MFD_CLOEXEC | _MFD_ALLOW_SEALING
+    if hasattr(os, "memfd_create"):
+        fd = os.memfd_create("metagross-drops", flags)
+    else:
+        fd = ct.CDLL(None, use_errno=True).memfd_create(b"metagross-drops", flags)
+        if fd < 0:
+            raise OSError(ct.get_errno(), "cannot create profile drop counter")
     try:
-        with open(f"/proc/self/fdinfo/{fd}", "rb") as info:
-            return next((line for line in info if line.startswith(b"eventfd-id:")), None)
-    except OSError:
-        return None
+        os.ftruncate(fd, _COUNTER_SIZE)
+        # A truncated mapping would fault on the next counter update.
+        fcntl.fcntl(fd, _F_ADD_SEALS, _F_SEAL_SHRINK | _F_SEAL_GROW)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
-def _checked_writer(fd, write, identify=_fd_identity):
+def map_drop_counter(fd: int) -> ct.c_uint64:
+    """Map an aligned counter without retaining a target descriptor."""
+    # Python before 3.13 cannot map without keeping an extra, low-numbered
+    # descriptor. The target must be free to close and reuse every number.
+    libc = ct.CDLL(None, use_errno=True)
+    libc.mmap.argtypes = (ct.c_void_p, ct.c_size_t, ct.c_int, ct.c_int,
+                          ct.c_int, ct.c_long)
+    libc.mmap.restype = ct.c_void_p
+    address = libc.mmap(None, _COUNTER_SIZE, mmap.PROT_READ | mmap.PROT_WRITE,
+                        mmap.MAP_SHARED, fd, 0)
+    if address == ct.c_void_p(-1).value:
+        raise OSError(ct.get_errno(), "cannot map profile drop counter")
+    counter = ct.c_uint64.from_address(address)
+    # Never unmap under a live writer, even during interpreter shutdown.
+    cleanup = weakref.finalize(counter, libc.munmap, ct.c_void_p(address),
+                               ct.c_size_t(_COUNTER_SIZE))
+    cleanup.atexit = False
+    return counter
+
+
+def _checked_writer(fd, write):
     """Pin and validate the endpoint for each write, including retries."""
-    identity = identify(fd)
+    identity = _fd_identity(fd)
 
     def send(data):
         # Another thread may replace fd between validation and the write.
         pinned = os.dup(fd)
         try:
-            if identity is None or identify(pinned) != identity:
+            if identity is None or _fd_identity(pinned) != identity:
                 raise OSError("profile descriptor replaced")
             write(pinned, data)
         finally:
@@ -222,7 +263,8 @@ class _DropCountWriter:
 
     The reader finds a dropped record only when a later one arrives, and a
     target that then stays inside library code writes none. Each drop is
-    therefore also added to `drops_fd`, an eventfd the controller reads.
+    therefore also reported through a shared counter, including a terminal
+    write error that leaves the profile pipe open.
 
     The descriptors are numbers in the target's own process. A target that
     closes the descriptors it inherited can later be handed the same numbers
@@ -231,7 +273,7 @@ class _DropCountWriter:
     """
 
     def __init__(self, fd: int, write_record=None, clock=time.monotonic,
-                 drops_fd: int | None = None, wait_writable=_wait_writable,
+                 counter=None, wait_writable=_wait_writable,
                  on_closed=lambda: None):
         self._fd = fd
         self._write_record = write_record or _checked_writer(fd, os.write)
@@ -239,20 +281,19 @@ class _DropCountWriter:
         self._wait_writable = wait_writable
         self._on_closed = on_closed
         self._no_wait_before = 0.0
-        self._notify_drop = None
-        if drops_fd is not None:
-            self._notify_drop = _checked_writer(
-                drops_fd, os.eventfd_write, _counter_identity)
+        self._counter = counter
         self.dropped = 0
         self.closed = False
 
-    def _count_drop(self) -> None:
-        self.dropped += 1
-        if self._notify_drop is not None:
-            try:
-                self._notify_drop(1)
-            except OSError:
-                self.closed = True  # a broken trace channel must never kill the target
+    def _report_loss(self, *, terminal=False) -> None:
+        # The emitter lock serializes writers. Never need a spare descriptor
+        # to report that duplicating the profile descriptor just failed.
+        if terminal:
+            self.closed = True
+        else:
+            self.dropped += 1
+        if self._counter is not None:
+            self._counter.value = self.dropped + int(terminal)
 
     def write(self, data: bytes) -> bool:
         if self.closed:
@@ -268,13 +309,13 @@ class _DropCountWriter:
         try:
             self._write_record(data)
         except BlockingIOError:
-            self._count_drop()
+            self._report_loss()
             return False
         except OSError:
             # Closed by the target (EBADF) or by the controller (EPIPE). A
             # broken trace pipe must never kill the target, and the number
             # must not be written to again: the target may reuse it.
-            self.closed = True
+            self._report_loss(terminal=True)
             return False
         return True
 
@@ -292,7 +333,7 @@ class _DropCountWriter:
                     # record shows, or from the stream ending without END.
                     if may_wait:
                         self._no_wait_before = now + _STALL_COOLDOWN_S
-                    self._count_drop()
+                    self._report_loss()
                     return False
                 # This runs under `_FrameEmitter`'s lock, so sleep in the
                 # kernel until the pipe has room instead of spinning: other
@@ -301,7 +342,7 @@ class _DropCountWriter:
                 self._wait_writable(self._fd, deadline - now)
                 continue
             except OSError:
-                self.closed = True  # see `write`
+                self._report_loss(terminal=True)
                 return False
             return True
 
@@ -552,7 +593,6 @@ class ProfileReader:
                                         daemon=True)
         self._busy = False  # the thread holds bytes that are not queued yet
         self._discarding = False
-        self._dropped = 0   # records the target reports it dropped
         self._announced_drops = 0
         self.at_eof = False
         # The latest instant at which the stream was seen empty: every record
@@ -696,14 +736,12 @@ class ProfileReader:
         """
         if self._drops_fd is None:
             return False
-        try:
-            self._dropped += os.eventfd_read(self._drops_fd)
-        except OSError:
-            pass  # no drops since the last read
+        raw = os.pread(self._drops_fd, _COUNTER_SIZE, 0)
+        dropped = int.from_bytes(raw, sys.byteorder)
         known = max(self._reader.revealed_drops, self._announced_drops)
-        if self._dropped <= known:
+        if dropped <= known:
             return False
-        self._announced_drops = self._dropped
+        self._announced_drops = dropped
         return True
 
     def drain_to_eof(self, deadline: float) -> list:
@@ -824,7 +862,7 @@ def report_span() -> None:
 
 
 def install(write_fd: int, project_root: str,
-            drops_fd: int | None = None, *, attribution: bool = True) -> None:
+            counter=None, *, attribution: bool = True) -> None:
     """Mark target startup and shutdown, optionally tracking project frames."""
     global _current_emitter, _spans_used
     _spans_used = False
@@ -838,17 +876,13 @@ def install(write_fd: int, project_root: str,
     # an EAGAIN on HELLO itself would desync the reader's very first
     # expected seq before anything downstream can recover from it.
     os.set_blocking(write_fd, False)
-    owned = [(write_fd, _fd_identity, _fd_identity(write_fd))]
-    if drops_fd is not None:
-        owned.append((drops_fd, _counter_identity, _counter_identity(drops_fd)))
+    pipe_identity = _fd_identity(write_fd)
 
     def close_in_forked_child() -> None:
         # A worker holding the pipe open would delay EOF for its parent.
-        for fd, identify, identity in owned:
-            if identity is None or identify(fd) != identity:
-                continue
+        if pipe_identity is not None and _fd_identity(write_fd) == pipe_identity:
             try:
-                os.close(fd)
+                os.close(write_fd)
             except OSError:
                 pass
 
@@ -875,7 +909,7 @@ def install(write_fd: int, project_root: str,
         threading.setprofile(None)
         sys.setprofile(None)
 
-    writer = _DropCountWriter(write_fd, drops_fd=drops_fd, on_closed=stop_profiling)
+    writer = _DropCountWriter(write_fd, counter=counter, on_closed=stop_profiling)
     emitter = _FrameEmitter(writer.write)
     _current_emitter = emitter
 

@@ -1993,15 +1993,25 @@ class ProfileDropTest(unittest.TestCase):
         def full_pipe(fd, data):
             raise BlockingIOError()
 
-        drops_fd = os.eventfd(0, os.EFD_NONBLOCK)
-        self.addCleanup(os.close, drops_fd)
+        counter = ctypes.c_uint64()
         clock = iter([0.0, 5.0]).__next__  # the bounded wait times out at once
-        writer = _writer(full_pipe, clock=clock, drops_fd=drops_fd)
+        writer = _writer(full_pipe, clock=clock, counter=counter)
         emitter = _profile._FrameEmitter(writer.write)
         emitter.span(1, 10, "step")                              # ordinary
         emitter.emit(_profile.CALL, 1, 20, "f", "/p/a.py", 1)    # its FRAME_DEF
         self.assertEqual(writer.dropped, 2)
-        self.assertEqual(os.eventfd_read(drops_fd), 2)
+        self.assertEqual(counter.value, 2)
+
+    def test_terminal_write_errors_notify_the_reader_before_the_next_call(self):
+        for record in (_profile.encode_span(1, 10, "step"),
+                       _profile._encode_frame_def(0, "work", "example.py", 1)):
+            with self.subTest(record=_profile.record_type(record)):
+                counter = ctypes.c_uint64()
+                writer = _writer(mock.Mock(side_effect=OSError), counter=counter)
+                self.assertFalse(writer.write(record))
+                self.assertEqual(counter.value, 1)
+                self.assertFalse(writer.write(record))
+                self.assertEqual(counter.value, 1)
 
     def test_hook_replaced_is_never_dropped(self):
         attempts = []
@@ -2177,31 +2187,55 @@ class ProfileDropTest(unittest.TestCase):
         self.assertTrue(writer.closed)
 
     def test_drop_notification_never_goes_to_a_reused_descriptor(self):
-        drops = os.eventfd(0, os.EFD_NONBLOCK)
+        drops = _profile.create_drop_counter()
         self.addCleanup(os.close, drops)
-
-        def full(fd, data):
-            raise BlockingIOError()
-
-        writer = _writer(full, drops_fd=drops)
+        counter = _profile.map_drop_counter(drops)
+        writer = _writer(mock.Mock(side_effect=BlockingIOError), counter=counter)
         with tempfile.TemporaryFile() as log:
             os.dup2(log.fileno(), drops, inheritable=False)
             writer.write(_profile.encode_span(1, 10, "step"))
             self.assertEqual(os.fstat(log.fileno()).st_size, 0)
-        self.assertTrue(writer.closed)
+        self.assertEqual(counter.value, 1)
+
+    def test_counter_cannot_shrink_and_releases_its_mapping(self):
+        fd = _profile.create_drop_counter()
+        self.addCleanup(os.close, fd)
+        inode = os.fstat(fd).st_ino
+
+        def mapped():
+            with open("/proc/self/maps", encoding="utf-8", errors="replace") as maps:
+                return any(int(line.split(None, 5)[4]) == inode and "memfd:" in line
+                           for line in maps)
+
+        counter = _profile.map_drop_counter(fd)
+        self.assertTrue(mapped())
+        with self.assertRaises(PermissionError):
+            os.ftruncate(fd, 0)
+        del counter
+        self.assertFalse(mapped())
+
+    def test_failed_counter_setup_closes_its_descriptor(self):
+        before = set(os.listdir("/proc/self/fd"))
+        with mock.patch("metagross._profile.os.ftruncate", side_effect=OSError):
+            with self.assertRaises(OSError):
+                _profile.create_drop_counter()
+        self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+
+    def test_invalid_drop_descriptor_is_rejected(self):
+        with self.assertRaises(OSError):
+            _profile.map_drop_counter(-1)
 
     def test_drop_notification_never_increments_a_replacement_eventfd(self):
-        counter = os.eventfd(0, os.EFD_NONBLOCK)
-        self.addCleanup(os.close, counter)
-        target = os.dup(counter)
+        target = _profile.create_drop_counter()
         self.addCleanup(os.close, target)
-        writer = _writer(mock.Mock(side_effect=BlockingIOError), drops_fd=target)
+        counter = _profile.map_drop_counter(target)
+        writer = _writer(mock.Mock(side_effect=BlockingIOError), counter=counter)
         replacement = os.eventfd(7, os.EFD_NONBLOCK)
         self.addCleanup(os.close, replacement)
         os.dup2(replacement, target, inheritable=False)
         writer.write(_profile.encode_span(1, 10, "step"))
         self.assertEqual(os.eventfd_read(replacement), 7)
-        self.assertTrue(writer.closed)
+        self.assertEqual(counter.value, 1)
 
     def test_waiting_for_room_sleeps_on_the_descriptor(self):
         r, w = os.pipe()
@@ -2362,7 +2396,7 @@ class ProfileReaderTest(unittest.TestCase):
         r, w = os.pipe()
         self.addCleanup(os.close, r)
         self.addCleanup(os.close, w)
-        drops_fd = os.eventfd(0, os.EFD_NONBLOCK)
+        drops_fd = _profile.create_drop_counter()
         self.addCleanup(os.close, drops_fd)
         reader = _profile.ProfileReader(r, drops_fd=drops_fd)
         reader.start()
@@ -2370,7 +2404,7 @@ class ProfileReaderTest(unittest.TestCase):
         os.write(w, _encode_frame(_profile.CALL, 7, 100, "run", "/p/a.py", 3))
         self._poll_until(reader, lambda out: any(r[0] == "frame" for r in out))
         self.assertNotIn(("gap", None), reader.poll())
-        os.eventfd_write(drops_fd, 2)
+        _profile.map_drop_counter(drops_fd).value = 2
         self.assertEqual(reader.poll(), [("gap", None)])
         self.assertEqual(reader.poll(), [])  # reported once
 
@@ -2378,14 +2412,14 @@ class ProfileReaderTest(unittest.TestCase):
         r, w = os.pipe()
         self.addCleanup(os.close, r)
         self.addCleanup(os.close, w)
-        drops_fd = os.eventfd(0, os.EFD_NONBLOCK)
+        drops_fd = _profile.create_drop_counter()
         self.addCleanup(os.close, drops_fd)
         reader = _profile.ProfileReader(r, drops_fd=drops_fd)
         reader.start()
         os.write(w, _profile.encode_hello(pid=1, start_ns=0))
         os.write(w, _encode_frame(_profile.CALL, 7, 100, "run", "/p/a.py", 3))
         _profile._next_seq()  # one dropped record
-        os.eventfd_write(drops_fd, 1)
+        _profile.map_drop_counter(drops_fd).value = 1
         os.write(w, _profile._encode_frame_ref(_profile.RETURN, 7, 200, 0))
         out = self._poll_until(
             reader, lambda out: sum(r[0] == "frame" for r in out) == 2)
@@ -4737,6 +4771,34 @@ class _FakeBPF:
         self.cleaned = True
 
 
+def _after_descriptor_exhaustion(action, trace):
+    """Lose a span and frame exit, then wait for a trace row before exiting."""
+    return f"""
+import os
+import resource
+import time
+
+import metagross
+
+limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+def first():
+    with metagross.span("old"):
+        resource.setrlimit(resource.RLIMIT_NOFILE, (0, limits[1]))
+
+def second():
+    resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+    {action}
+    deadline = time.monotonic() + 5
+    while not os.stat({trace!r}).st_size:
+        if time.monotonic() >= deadline:
+            raise RuntimeError("no event delivered while the target was running")
+        time.sleep(0.01)
+
+first()
+second()
+"""
+
+
 class EventLoopTest(unittest.TestCase):
     """The tracing loop with a real script and a ring buffer fed by the test.
 
@@ -4803,6 +4865,21 @@ class EventLoopTest(unittest.TestCase):
         with open(self.summary, encoding="utf-8") as stream:
             summary = json.load(stream)
         return status, rows, summary, stderr.getvalue()
+
+    def test_descriptor_exhaustion_clears_stale_frame_and_span_before_exit(self):
+        marker = os.path.join(self.project, "in-work")
+        with open(self.script, "w", encoding="utf-8") as stream:
+            stream.write(_after_descriptor_exhaustion(
+                f"open({marker!r}, 'x').close()", self.trace))
+        self._once_in_work(lambda bpf: bpf.emit(16))
+        status, rows, summary, stderr = self._run()
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(len(rows), 1)
+        for key in ("function", "file", "line", "span"):
+            self.assertIsNone(rows[0][key], key)
+        self.assertFalse(summary["complete"])
+        self.assertEqual(summary["capture"]["lost_profile_records"], 1)
+        self.assertEqual(summary["capture"]["attributed"], 0)
 
     def test_fork_failure_closes_startup_descriptors(self):
         before = set(os.listdir("/proc/self/fd"))
@@ -5230,6 +5307,34 @@ class LiveTraceTest(_LiveScriptTest):
         self.assertEqual(len(demo_allocs), 3)
         frees = [r for r in records if r["api"].startswith("cuMemFree")]
         self.assertGreaterEqual(len(frees), 3)
+
+    def test_gpu_call_after_descriptor_exhaustion_has_no_stale_caller(self):
+        trace = _fresh_output_path(self)
+        summary = _fresh_output_path(self)
+        script = self._script(
+            "exhausted.py",
+            "import sys\n"
+            f"sys.path.insert(0, {os.path.abspath('examples')!r})\n"
+            "import gpu_demo\n"
+            "context = gpu_demo.setup_gpu()\n"
+            + _after_descriptor_exhaustion(
+                "gpu_demo.check(gpu_demo.cuda.cuCtxSynchronize(), 'sync')", trace)
+            + "gpu_demo.check(gpu_demo.cuda.cuCtxDestroy_v2(context), 'destroy')\n")
+        proc = subprocess.run(
+            ["/usr/bin/python3", "-m", "metagross", "--json", "--trace", "sync",
+             "--output", trace, "--summary-output", summary,
+             "--project-root", self.project, script],
+            capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with open(trace) as stream:
+            syncs = [row for row in map(json.loads, stream)
+                     if row["api"] == "cuCtxSynchronize"]
+        self.assertEqual(len(syncs), 1)
+        self.assertEqual(syncs[0]["return_code"], 0)
+        self.assertIsNone(syncs[0]["function"])
+        self.assertIsNone(syncs[0]["span"])
+        with open(summary) as stream:
+            self.assertFalse(json.load(stream)["complete"])
 
     def test_launch_only_without_attribution(self):
         summary_name = _fresh_output_path(self)

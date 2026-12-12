@@ -6,9 +6,9 @@ User-visible changes to Metagross. Versions follow `metagross.__version__`.
 
 - Metagross rejects a trace or summary destination that would overwrite
   the target script.
-- Profile records and drop notifications stop when a script closes the
-  tracer's descriptors and reuses their numbers for its own files or
-  event counters.
+- A failed profile write invalidates the previous Python caller and span
+  while the script is still running, even when no file descriptors are
+  available. Reused descriptors receive no trace data.
 - Identical functions defined in different files keep their own source
   paths and project membership during attribution.
 - Viewers use the final memory totals from a matching summary when
