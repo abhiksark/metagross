@@ -1,5 +1,5 @@
 # metagross/_profile.py
-"""Profiling hooks run inside the traced child; record codec (wire v4)."""
+"""Profiling hooks run inside the traced child; record codec (wire v5)."""
 from __future__ import annotations
 
 import atexit
@@ -36,10 +36,11 @@ SPAN_SET = 4    # a thread's active span is now this name
 SPAN_CLEAR = 5  # a thread has no active span
 HOOK_REPLACED = 6  # the target swapped out the profiling hook
 END = 7  # the target is exiting normally; the stream is whole up to here
+IDENTITY_LOST = 8  # a frame or span cannot be represented without loss
 
-_WIRE_VERSION = 4
+_WIRE_VERSION = 5
 _SEQ_MOD = 2**32
-_MAX_STR = 500
+MAX_NAME_BYTES = 1024  # fits the viewer and keeps frame definitions below PIPE_BUF
 _MAX_FRAMES = 1 << 16  # distinct frames the controller keeps per capture
 _COUNTER_SIZE = ct.sizeof(ct.c_uint64)
 # Linux ABI values for Python builds made with older headers.
@@ -62,8 +63,7 @@ _FRAME_DEF_PREFIX = struct.Struct("<IIIHH")  # frame_id, line, _pad, func_len, p
 _FRAME_REF_BODY = struct.Struct("<IQI")  # tid, ts_ns, frame_id
 _SPAN_SET_PREFIX = struct.Struct("<IQH")  # tid, ts_ns, name_len
 _SPAN_CLEAR_BODY = struct.Struct("<IQ")  # tid, ts_ns
-_HOOK_REPLACED_BODY = struct.Struct("<Q")  # ts_ns
-_END_BODY = struct.Struct("<Q")  # ts_ns
+_TIMESTAMP_BODY = struct.Struct("<Q")  # HOOK_REPLACED, END, IDENTITY_LOST
 
 _FRAME_RTYPE_BY_KIND = {CALL: _FRAME_CALL_RTYPE, RETURN: _FRAME_RETURN_RTYPE}
 _KIND_BY_FRAME_RTYPE = {_FRAME_CALL_RTYPE: CALL, _FRAME_RETURN_RTYPE: RETURN}
@@ -98,9 +98,22 @@ def encode_hello(pid: int, start_ns: int) -> bytes:
                                start_ns & 0xFFFFFFFFFFFFFFFF))
 
 
-def _encode_frame_def(frame_id, func, path, line) -> bytes:
-    func_bytes = func.encode("utf-8", "replace")[:_MAX_STR]
-    path_bytes = path.encode("utf-8", "replace")[:_MAX_STR]
+def _encode_name(name: str) -> bytes | None:
+    """Never turn distinct names into the same prefix or replacement text."""
+    if len(name) > MAX_NAME_BYTES:
+        return None
+    try:
+        encoded = name.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return encoded if len(encoded) <= MAX_NAME_BYTES else None
+
+
+def _encode_frame_def(frame_id, func, path, line) -> bytes | None:
+    func_bytes = _encode_name(func)
+    path_bytes = _encode_name(path)
+    if func_bytes is None or path_bytes is None:
+        return None
     seq = _next_seq()
     return (_COMMON.pack(FRAME_DEF, seq, 0)
             + _FRAME_DEF_PREFIX.pack(frame_id, line, 0, len(func_bytes), len(path_bytes))
@@ -143,8 +156,11 @@ class _FrameEmitter:
             frame_id = self._frames.get(key)
             if frame_id is None:
                 frame_id = self._next_id
-                if self._write(
-                        _encode_frame_def(frame_id, func, path, line)) is False:
+                definition = _encode_frame_def(frame_id, func, path, line)
+                if definition is None:
+                    self._write(_encode_marker(IDENTITY_LOST, ts))
+                    return
+                if self._write(definition) is False:
                     # The definition never left, so a reference to it would
                     # name a frame the reader does not know. Its unused seq
                     # shows the reader a gap; define the frame again later.
@@ -301,7 +317,7 @@ class _DropCountWriter:
             self._on_closed()
             return False
         # Every record is well under PIPE_BUF (the largest, a FRAME_DEF,
-        # is at most ~6 + 16 + 2*_MAX_STR bytes), so a successful os.write
+        # is at most 6 + 16 + 2*MAX_NAME_BYTES bytes), so a successful os.write
         # on a pipe is always atomic here: the return value is never a
         # partial write that would itself desync the reader's byte stream.
         if record_type(data) in (FRAME_DEF, HOOK_REPLACED, END):
@@ -349,23 +365,26 @@ class _DropCountWriter:
 
 def encode_span(tid, ts_ns, name) -> bytes:
     """Encode the span now active on a thread; `None` means no span."""
-    seq = _next_seq()
     if name is None:
-        return (_COMMON.pack(SPAN_CLEAR, seq, 0)
+        return (_COMMON.pack(SPAN_CLEAR, _next_seq(), 0)
                 + _SPAN_CLEAR_BODY.pack(tid, ts_ns))
-    name_bytes = name.encode("utf-8", "replace")[:_MAX_STR]
-    return (_COMMON.pack(SPAN_SET, seq, 0)
+    name_bytes = _encode_name(name)
+    if name_bytes is None:
+        return _encode_marker(IDENTITY_LOST, ts_ns)
+    return (_COMMON.pack(SPAN_SET, _next_seq(), 0)
             + _SPAN_SET_PREFIX.pack(tid, ts_ns, len(name_bytes)) + name_bytes)
 
 
+def _encode_marker(rtype, ts_ns) -> bytes:
+    return _COMMON.pack(rtype, _next_seq(), 0) + _TIMESTAMP_BODY.pack(ts_ns)
+
+
 def encode_hook_replaced(ts_ns) -> bytes:
-    seq = _next_seq()
-    return _COMMON.pack(HOOK_REPLACED, seq, 0) + _HOOK_REPLACED_BODY.pack(ts_ns)
+    return _encode_marker(HOOK_REPLACED, ts_ns)
 
 
 def encode_end(ts_ns) -> bytes:
-    seq = _next_seq()
-    return _COMMON.pack(END, seq, 0) + _END_BODY.pack(ts_ns)
+    return _encode_marker(END, ts_ns)
 
 
 class RecordReader:
@@ -401,6 +420,7 @@ class RecordReader:
         # writer dropped and a later record revealed.
         self.revealed_drops = 0
         self.hook_replacements = 0
+        self.identity_losses = 0
         # Records dropped after the last one that arrived leave no seq hole
         # to find. Every target writes END when it exits normally.
         self._ended = False
@@ -445,7 +465,7 @@ class RecordReader:
                     break
                 frame_id, line, _pad, fl, pl = _FRAME_DEF_PREFIX.unpack_from(
                     buf, body)
-                if fl > _MAX_STR or pl > _MAX_STR:
+                if fl > MAX_NAME_BYTES or pl > MAX_NAME_BYTES:
                     return self._corrupt(out)  # the hook never writes this
                 end = names + fl + pl
                 if size < end:
@@ -480,7 +500,7 @@ class RecordReader:
                 if size < name_at:
                     break
                 tid, ts_ns, nl = _SPAN_SET_PREFIX.unpack_from(buf, body)
-                if nl > _MAX_STR:
+                if nl > MAX_NAME_BYTES:
                     return self._corrupt(out)
                 end = name_at + nl
                 if size < end:
@@ -495,24 +515,22 @@ class RecordReader:
                 tid, ts_ns = _SPAN_CLEAR_BODY.unpack_from(buf, body)
                 self._note_seq(seq, out, ts_ns)
                 out.append(("span", tid, ts_ns, None))
-            elif rtype == HOOK_REPLACED:
-                end = body + _HOOK_REPLACED_BODY.size
+            elif rtype in (HOOK_REPLACED, IDENTITY_LOST, END):
+                end = body + _TIMESTAMP_BODY.size
                 if size < end:
                     break
-                (ts_ns,) = _HOOK_REPLACED_BODY.unpack_from(buf, body)
+                (ts_ns,) = _TIMESTAMP_BODY.unpack_from(buf, body)
                 self._note_seq(seq, out, ts_ns)
-                # Frames open on that thread will never be seen to return;
-                # treat it like lost records and forget what came before.
-                self.hook_replacements += 1
-                self.lost_records += 1
-                out.append(("gap", ts_ns))
-            elif rtype == END:
-                end = body + _END_BODY.size
-                if size < end:
-                    break
-                (ts_ns,) = _END_BODY.unpack_from(buf, body)
-                self._note_seq(seq, out, ts_ns)
-                self._ended = True
+                if rtype == END:
+                    self._ended = True
+                else:
+                    # Open frames and spans can no longer be trusted.
+                    if rtype == HOOK_REPLACED:
+                        self.hook_replacements += 1
+                    else:
+                        self.identity_losses += 1
+                    self.lost_records += 1
+                    out.append(("gap", ts_ns))
             else:
                 return self._corrupt(out)  # unknown rtype
             pos = end
@@ -677,6 +695,10 @@ class ProfileReader:
     def hook_replacements(self) -> int:
         """Return how often the target replaced the profiling hook."""
         return self._reader.hook_replacements
+
+    def identity_losses(self) -> int:
+        """Return the number of frames or spans with unrepresentable names."""
+        return self._reader.identity_losses
 
     def ended_early(self) -> bool:
         """Return whether the stream stopped without the target's END."""

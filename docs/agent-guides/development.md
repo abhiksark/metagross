@@ -232,6 +232,9 @@ Rules:
 - Multi-threaded emitters (the profiling hook runs on every target thread)
   must assign the record's `seq` and write its bytes under the same lock, or
   the pipe can carry seqs out of order and manufacture false gaps.
+- Keep each write within `PIPE_BUF` and each identity within the viewer's
+  text limit. Emit a timestamped `IDENTITY_LOST` record whenever a name or
+  path cannot be sent intact. Truncation can merge distinct callers.
 
 ## Attribution rules
 

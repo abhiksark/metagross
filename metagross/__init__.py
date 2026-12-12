@@ -1115,7 +1115,12 @@ def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
                   "normal exit (the script was killed or closed the tracer's "
                   "descriptors, or the tracer fell behind); its last calls "
                   "are unattributed", file=sys.stderr)
-        overrun = lost_profile - hook_replacements - ended_early
+        identity_losses = profile_reader.identity_losses()
+        if identity_losses:
+            print(f"metagross: lost {identity_losses} profile records because a "
+                  f"function, path or span exceeded {_profile.MAX_NAME_BYTES} "
+                  "UTF-8 bytes or could not be encoded", file=sys.stderr)
+        overrun = lost_profile - hook_replacements - ended_early - identity_losses
         if overrun > 0:
             print(f"metagross: lost {overrun} profile records (writer overrun)",
                   file=sys.stderr)

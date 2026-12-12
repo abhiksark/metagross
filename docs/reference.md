@@ -189,7 +189,11 @@ with the low-level `_thread` module are not profiled, so their calls are
 `<unknown>`.
 
 Metagross checks project membership by source path. Identical functions in
-different files keep separate source locations.
+different files keep separate source locations. Metagross preserves each
+function name, source path and span name up to 1,024 UTF-8 bytes. If any
+one exceeds that limit or cannot be encoded as UTF-8, Metagross discards
+the active frames and spans and marks the capture incomplete. Calls have
+unknown attribution until new profile records establish their caller.
 
 Python reports a function's return before releasing its local variables.
 Metagross therefore attributes a driver call made by a destructor at
@@ -868,12 +872,11 @@ memory samples at 120, and each top-groups section at eight rows.
 Display text and detail fields are capped and control characters are sanitized.
 These bounds keep inspection usable but do not make hostile input harmless.
 
-The tracer bounds what it keeps from the target's profile pipe: names longer
-than 500 bytes are treated as a corrupt stream, at most 65,536 distinct project
-frames are kept, and unread profile data is capped at 16 MiB, after which the
-target drops and counts records. Calls to frames beyond that count are counted
-as lost profile records and treated like any other loss: the frames known at
-that point are forgotten and the capture is incomplete. On every loop
+The tracer keeps at most 65,536 distinct project frames and caps unread
+profile data at 16 MiB. Once the buffer fills, the target drops and counts
+records. Calls to frames beyond the frame limit also count as lost profile
+records. In either case the tracer forgets the frames known at that point
+and marks the capture incomplete. On every loop
 tick, whether or not the GPU is active, frame history older than 100 ms before
 the last ring buffer drain and the oldest call still waiting is discarded,
 nothing is kept for a thread whose history is empty, and at most 512 KiB of

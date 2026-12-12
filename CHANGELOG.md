@@ -11,6 +11,9 @@ User-visible changes to Metagross. Versions follow `metagross.__version__`.
   available. Reused descriptors receive no trace data.
 - Identical functions defined in different files keep their own source
   paths and project membership during attribution.
+- Function names, source paths and span names retain up to 1,024 UTF-8
+  bytes each. Longer or unencodable names mark the capture incomplete
+  so distinct callers cannot merge under a shared prefix.
 - Viewers use the final memory totals from a matching summary when
   allocations and frees overlap across threads. A summary for another
   process reports `MISMATCH` even if the event counts agree.

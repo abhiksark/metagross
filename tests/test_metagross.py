@@ -13,6 +13,7 @@ import os
 import re
 import resource
 import runpy
+import select
 import shutil
 import signal
 import stat
@@ -1720,27 +1721,54 @@ class RecordCodecTest(unittest.TestCase):
                 + _encode_frame(_profile.RETURN, 1, 2, "a", "/p/a.py", 1))
         self.assertEqual(len(reader.feed(blob)), 2)
 
-    def test_truncated_multibyte_does_not_raise(self):
-        # "x" + "e"-acute * 300 is 601 bytes; the raw 500-byte truncation in
-        # encode_frame cuts the 500th byte inside a two-byte "e"-acute
-        # character (byte 499 is its leading 0xC3), so a strict utf-8
-        # decode of the truncated bytes raises UnicodeDecodeError. feed()
-        # must not raise; it replaces the partial character and still
-        # yields exactly one record.
+    def test_long_multibyte_names_keep_distinct_suffixes_across_reads(self):
         reader = self._reader_after_hello()
-        long_str = "x" + "é" * 300
-        blob = _encode_frame(_profile.CALL, 3, 42, long_str,
-                                     long_str, 5)
-        records = reader.feed(blob)
-        self.assertEqual(len(records), 1)
-        self.assertTrue(records[0][4].endswith("�"))
-        self.assertTrue(records[0][5].endswith("�"))
+        records = []
+        emitter = _profile._FrameEmitter(records.append)
+        prefix = "x" + "é" * 511
+        expected = []
+        for suffix in ("a", "b"):
+            name = prefix + suffix
+            emitter.emit(_profile.CALL, 3, 42, name, name, 5)
+            emitter.span(3, 43, name)
+            expected.extend([("frame", _profile.CALL, 3, 42, name, name, 5),
+                             ("span", 3, 43, name)])
+        actual = []
+        for record in records:
+            self.assertLessEqual(len(record), select.PIPE_BUF)
+            actual.extend(reader.feed(record[:-1]))
+            actual.extend(reader.feed(record[-1:]))
+        self.assertEqual(actual, expected)
+        self.assertEqual(reader.lost_records, 0)
+
+    def test_unrepresentable_identity_reports_a_gap_and_recovers(self):
+        for bad in ("x" + "é" * 512, "bad\udcff"):
+            with self.subTest(bad=ascii(bad[:5])):
+                reader = self._reader_after_hello()
+                records = []
+                emitter = _profile._FrameEmitter(records.append)
+                emitter.emit(_profile.CALL, 7, 10, "outer", "p.py", 1)
+                emitter.emit(_profile.CALL, 7, 20, "run", bad, 2)
+                emitter.emit(_profile.RETURN, 7, 30, "run", bad, 2)
+                emitter.emit(_profile.CALL, 7, 40, bad, "p.py", 3)
+                emitter.span(7, 50, bad)
+                emitter.emit(_profile.CALL, 7, 60, "outer", "p.py", 1)
+                emitter.end(70)
+                self.assertEqual(reader.feed(b"".join(records)), [
+                    ("frame", _profile.CALL, 7, 10, "outer", "p.py", 1),
+                    ("gap", 20), ("gap", 30), ("gap", 40), ("gap", 50),
+                    ("frame", _profile.CALL, 7, 60, "outer", "p.py", 1)])
+                self.assertEqual(reader.end_of_stream(), [])
+                self.assertEqual(reader.lost_records, 4)
+                self.assertEqual(reader.identity_losses, 4)
+                self.assertEqual(reader.revealed_drops, 0)
+                self.assertEqual(reader.hook_replacements, 0)
 
     def test_hello_yields_nothing_and_sets_version(self):
         reader = _profile.RecordReader()
         self.assertEqual(
             reader.feed(_profile.encode_hello(pid=4321, start_ns=99)), [])
-        self.assertEqual(reader.version, 4)
+        self.assertEqual(reader.version, 5)
 
     def test_missing_hello_emits_gap_then_frame(self):
         # No HELLO fed first: _expected starts as None, so the very first
@@ -1801,11 +1829,11 @@ class RecordCodecTest(unittest.TestCase):
         self.assertEqual(reader.lost_records, 2)  # the DEF and the CALL
 
     def test_oversized_name_length_is_a_corrupt_stream(self):
-        # The hook never writes a name longer than _MAX_STR. A longer length
+        # The hook never writes a name over the limit. A longer length
         # can only come from a target writing to the pipe itself; the reader
         # must not wait for, or keep, that much data.
         reader = self._reader_after_hello()
-        big = _profile._MAX_STR + 1
+        big = _profile.MAX_NAME_BYTES + 1
         header = _profile._COMMON.pack(_profile.FRAME_DEF, reader._expected, 0)
         definition = _profile._FRAME_DEF_PREFIX.pack(0, 1, 0, big, 1)
         self.assertEqual(reader.feed(header + definition), [("gap", None)])
@@ -4881,6 +4909,20 @@ class EventLoopTest(unittest.TestCase):
         self.assertEqual(summary["capture"]["lost_profile_records"], 1)
         self.assertEqual(summary["capture"]["attributed"], 0)
 
+    def test_oversized_function_does_not_inherit_caller_or_claim_an_overrun(self):
+        with open(self.script, "w", encoding="utf-8") as stream:
+            stream.write(self.SCRIPT.replace("work()", "w" * 1025 + "()"))
+        self._once_in_work(lambda bpf: bpf.emit(16))
+        status, rows, summary, stderr = self._run()
+        self.assertEqual(status, 7, stderr)
+        self.assertEqual(len(rows), 1)
+        self.assertIsNone(rows[0]["function"])
+        self.assertEqual(summary["top_functions"], [])
+        self.assertFalse(summary["complete"])
+        self.assertEqual(summary["capture"]["lost_profile_records"], 2)
+        self.assertIn("1024", stderr)
+        self.assertNotIn("writer overrun", stderr)
+
     def test_fork_failure_closes_startup_descriptors(self):
         before = set(os.listdir("/proc/self/fd"))
         with mock.patch("metagross.os.fork", side_effect=OSError("no processes")), \
@@ -5308,17 +5350,15 @@ class LiveTraceTest(_LiveScriptTest):
         frees = [r for r in records if r["api"].startswith("cuMemFree")]
         self.assertGreaterEqual(len(frees), 3)
 
-    def test_gpu_call_after_descriptor_exhaustion_has_no_stale_caller(self):
-        trace = _fresh_output_path(self)
+    def _trace_syncs(self, source, trace):
         summary = _fresh_output_path(self)
         script = self._script(
-            "exhausted.py",
+            "syncs.py",
             "import sys\n"
             f"sys.path.insert(0, {os.path.abspath('examples')!r})\n"
             "import gpu_demo\n"
             "context = gpu_demo.setup_gpu()\n"
-            + _after_descriptor_exhaustion(
-                "gpu_demo.check(gpu_demo.cuda.cuCtxSynchronize(), 'sync')", trace)
+            + source
             + "gpu_demo.check(gpu_demo.cuda.cuCtxDestroy_v2(context), 'destroy')\n")
         proc = subprocess.run(
             ["/usr/bin/python3", "-m", "metagross", "--json", "--trace", "sync",
@@ -5329,12 +5369,44 @@ class LiveTraceTest(_LiveScriptTest):
         with open(trace) as stream:
             syncs = [row for row in map(json.loads, stream)
                      if row["api"] == "cuCtxSynchronize"]
+        for row in syncs:
+            self.assertEqual(row["return_code"], 0)
+        with open(summary) as stream:
+            return syncs, json.load(stream)
+
+    def test_gpu_call_after_descriptor_exhaustion_has_no_stale_caller(self):
+        trace = _fresh_output_path(self)
+        source = _after_descriptor_exhaustion(
+            "gpu_demo.check(gpu_demo.cuda.cuCtxSynchronize(), 'sync')", trace)
+        syncs, summary = self._trace_syncs(source, trace)
         self.assertEqual(len(syncs), 1)
-        self.assertEqual(syncs[0]["return_code"], 0)
         self.assertIsNone(syncs[0]["function"])
         self.assertIsNone(syncs[0]["span"])
-        with open(summary) as stream:
-            self.assertFalse(json.load(stream)["complete"])
+        self.assertFalse(summary["complete"])
+
+    def test_long_source_paths_keep_separate_gpu_callers_and_summary_rows(self):
+        directory = self.project
+        for component in "xyz":
+            directory = os.path.join(directory, component * 170)
+            os.mkdir(directory)
+            os.chmod(directory, 0o755)
+        module = ("import gpu_demo\n"
+                  "def run():\n"
+                  "    gpu_demo.check(gpu_demo.cuda.cuCtxSynchronize(), 'sync')\n")
+        relative = os.path.relpath(directory, self.project)
+        paths = [self._script(os.path.join(relative, name), module)
+                 for name in ("module_a.py", "module_b.py")]
+        source = (f"sys.path.insert(0, {directory!r})\n"
+                  "import module_a, module_b\n"
+                  "module_a.run()\n"
+                  "module_b.run()\n")
+        syncs, summary = self._trace_syncs(source, _fresh_output_path(self))
+        self.assertEqual([(r["function"], r["file"]) for r in syncs],
+                         [("run", path) for path in paths])
+        callers = [(r["file"], r["count"]) for r in summary["top_functions"]
+                   if r["function"] == "run"]
+        self.assertCountEqual(callers, [(path, 1) for path in paths])
+        self.assertTrue(summary["complete"])
 
     def test_launch_only_without_attribution(self):
         summary_name = _fresh_output_path(self)
