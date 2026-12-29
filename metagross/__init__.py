@@ -1037,74 +1037,66 @@ def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
             except OSError:
                 pass
 
+    def _forward_sigint(_signum, _frame):
+        # Pass the first Ctrl-C on and keep looping; the script's exit status
+        # yields 130 once it terminates. A handler, not KeyboardInterrupt: an
+        # exception raised inside the loop would drop profile records already
+        # taken off the pipe and leave later calls with a stale frame.
+        nonlocal interrupted
+        if not interrupted and not reaped:
+            interrupted = True
+            try:
+                os.kill(pid, signal.SIGINT)
+            except OSError:
+                pass
+
     previous_sigterm = signal.signal(signal.SIGTERM, _forward_sigterm)
+    previous_sigint = signal.signal(signal.SIGINT, _forward_sigint)
     try:
         renderer.header()
-        while True:
-            try:
-                if not reaped:
-                    # Every call that returned before this instant is handed
-                    # over by the poll below. The profile drain after it can
-                    # take long, so history is pruned relative to this time.
-                    ring_drained_ns = time.monotonic_ns()
-                    # Do not sleep on the ring buffer while profile records
-                    # are waiting to be decoded.
-                    b.ring_buffer_poll(0 if profile_reader.has_backlog() else 50)
-                    for rec in profile_reader.poll():
-                        joiner.on_profile_record(rec)
-                    _emit_all(joiner.flush(
-                        time.monotonic_ns(),
-                        delivered_until_ns=ring_drained_ns,
-                        profile_drained_ns=profile_reader.drained_ns))
-                    if (libcuda_check_due is not None
-                            and time.monotonic() >= libcuda_check_due):
-                        mapped = _bpf.loaded_libcuda(pid)
-                        libcuda_check_due = (
-                            None if mapped
-                            else time.monotonic() + _LIBCUDA_CHECK_INTERVAL_S)
-                        warning = _libcuda_mismatch_warning(mapped, lib_path)
-                        if warning is not None:
-                            libcuda_mismatch = True
-                            print(warning, file=sys.stderr)
-                    wpid, status = os.waitpid(pid, os.WNOHANG)
-                    reaped = wpid == pid
-                if reaped:
-                    # Child has exited (status captured above): drain
-                    # whatever remains once more and stop, regardless of
-                    # further signals. Use ring_buffer_consume() when
-                    # available so events committed just before the child
-                    # exited (adaptive-wakeup) are not missed by a plain
-                    # poll(0).
-                    try:
-                        b.ring_buffer_consume()
-                    except AttributeError:
-                        b.ring_buffer_poll(0)
-                    # Normally the write end is already closed (the child
-                    # that held it is gone) and this reaches EOF quickly.
-                    # But a grandchild the target forked without exec could
-                    # still hold profile_w open, so this must never block
-                    # forever: bound the wait with a wall-clock deadline and
-                    # stop on EOF or timeout, whichever comes first.
-                    deadline = time.monotonic() + _FINAL_DRAIN_TIMEOUT_S
-                    for rec in profile_reader.drain_to_eof(deadline):
-                        joiner.on_profile_record(rec)
-                    _emit_all(joiner.flush(time.monotonic_ns(), force=True))
-                    break
-            except KeyboardInterrupt:
-                # 10. Forward SIGINT to the child and keep looping; its exit
-                # status will yield 130 naturally once it terminates. If the
-                # child was already reaped, the exit status is already
-                # known, so stop instead of re-waiting on an already-reaped
-                # pid.
-                if reaped:
-                    break
-                if not interrupted:
-                    interrupted = True
-                    try:
-                        os.kill(pid, signal.SIGINT)
-                    except OSError:
-                        pass
-                continue
+        while not reaped:
+            # Every call that returned before this instant is handed over
+            # by the poll below. The profile drain after it can take long,
+            # so history is pruned relative to this time.
+            ring_drained_ns = time.monotonic_ns()
+            # Do not sleep on the ring buffer while profile records are
+            # waiting to be decoded.
+            b.ring_buffer_poll(0 if profile_reader.has_backlog() else 50)
+            for rec in profile_reader.poll():
+                joiner.on_profile_record(rec)
+            _emit_all(joiner.flush(
+                time.monotonic_ns(),
+                delivered_until_ns=ring_drained_ns,
+                profile_drained_ns=profile_reader.drained_ns))
+            if (libcuda_check_due is not None
+                    and time.monotonic() >= libcuda_check_due):
+                mapped = _bpf.loaded_libcuda(pid)
+                libcuda_check_due = (
+                    None if mapped
+                    else time.monotonic() + _LIBCUDA_CHECK_INTERVAL_S)
+                warning = _libcuda_mismatch_warning(mapped, lib_path)
+                if warning is not None:
+                    libcuda_mismatch = True
+                    print(warning, file=sys.stderr)
+            wpid, status = os.waitpid(pid, os.WNOHANG)
+            reaped = wpid == pid
+        # Child has exited (status captured above): drain whatever remains
+        # once more. Use ring_buffer_consume() when available so events
+        # committed just before the child exited (adaptive-wakeup) are not
+        # missed by a plain poll(0).
+        try:
+            b.ring_buffer_consume()
+        except AttributeError:
+            b.ring_buffer_poll(0)
+        # Normally the write end is already closed (the child that held it
+        # is gone) and this reaches EOF quickly. But a grandchild the target
+        # forked without exec could still hold profile_w open, so this must
+        # never block forever: bound the wait with a wall-clock deadline and
+        # stop on EOF or timeout, whichever comes first.
+        deadline = time.monotonic() + _FINAL_DRAIN_TIMEOUT_S
+        for rec in profile_reader.drain_to_eof(deadline):
+            joiner.on_profile_record(rec)
+        _emit_all(joiner.flush(time.monotonic_ns(), force=True))
 
         # 9. Report loss counters as warnings and detach probes.
         lost = b["counters"][ct.c_int(0)].value
@@ -1152,6 +1144,8 @@ def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
         signal.signal(signal.SIGTERM, previous_sigterm)
         raise
     finally:
+        # From here on Ctrl-C raises again, as _wait_untraced() expects.
+        signal.signal(signal.SIGINT, previous_sigint)
         os.close(profile_r)
         os.close(drops_fd)
         b.cleanup()

@@ -74,6 +74,9 @@ User-visible changes to Metagross. Versions follow `metagross.__version__`.
 - Fix: a browser that closes its connection no longer makes the dashboard
   print a traceback, and viewer option errors no longer name internal
   functions.
+- Fix: Ctrl-C can no longer make later calls carry a stale function in a
+  capture reported complete. It could when the script kept running after the
+  interrupt and the tracer was applying profile records as it arrived.
 
 ## 0.1.1 (2026-10-02)
 
