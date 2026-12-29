@@ -80,6 +80,9 @@ User-visible changes to Metagross. Versions follow `metagross.__version__`.
 - Fix: the browser dashboard no longer stops answering after reading an event
   whose timestamp is outside the representable date range; the event is left
   off the timeline.
+- Fix: the tracer's summary keeps separate totals for at most 4,096 span
+  names instead of growing with every new name. Calls in later spans are
+  counted together as `<other>` in `top_spans`.
 
 ## 0.1.1 (2026-10-02)
 

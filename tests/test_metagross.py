@@ -287,6 +287,33 @@ class CaptureStatsTest(unittest.TestCase):
         self.assertEqual(snapshot["top_spans"][0]["span"], "forward")
         self.assertEqual(snapshot["top_spans"][0]["count"], 2)
 
+    def test_span_names_past_the_limit_are_counted_together(self):
+        joiner = _events.Joiner()
+        stats = _events.CaptureStats()
+        frame = _events.FrameInfo("step", "/p/train.py", 10)
+
+        def observe(span):
+            stats.observe(joiner.enrich(_events.AttributedEvent(
+                _raw(15, args=(0x77,), dur=10), _bpf.API_BY_ID[15], frame,
+                span=span)))
+
+        for index in range(4096):
+            observe(f"step-{index}")
+        observe("step-4095")  # the last name within the limit keeps its row
+        observe("step-4096")
+        observe("step-4096")
+        observe("step-4097")
+        snapshot = stats.snapshot(
+            lost_events=0,
+            dropped_nested_calls=0,
+            observed_outstanding_bytes=0,
+            render_failed=False,
+        )
+        counts = {row["span"]: row["count"] for row in snapshot["top_spans"]}
+        self.assertEqual(counts.get("<other>"), 3)
+        self.assertEqual(counts.get("step-4095"), 2)
+        self.assertNotIn("step-4096", counts)
+
     def test_loss_or_render_failure_marks_snapshot_incomplete(self):
         stats = _events.CaptureStats()
         snapshot = stats.snapshot(
