@@ -35,8 +35,10 @@ END = 7  # the target is exiting normally; the stream is whole up to here
 
 _WIRE_VERSION = 4
 _SEQ_MOD = 2**32
+_SEQ_MASK = _SEQ_MOD - 1
 _MAX_STR = 500
 _MAX_FRAMES = 1 << 16  # distinct frames the controller keeps per capture
+_MAX_CLASSIFIER_CACHE = 16384  # bounded code/path caches inside the target
 _MAX_QUEUED_CHUNKS = 256  # 64 KiB reads the controller may fall behind by
 _POLL_CHUNKS = 8  # 64 KiB reads decoded per call, so the caller's loop keeps turning
 _MUST_DELIVER_TIMEOUT_S = 1.0  # wait on a full pipe for a record that must arrive
@@ -55,6 +57,16 @@ _SPAN_CLEAR_BODY = struct.Struct("<IQ")  # tid, ts_ns
 _HOOK_REPLACED_BODY = struct.Struct("<Q")  # ts_ns
 _END_BODY = struct.Struct("<Q")  # ts_ns
 
+# Combined header+body structs avoid two pack() calls and a bytes concat per record.
+_HELLO_FULL = struct.Struct("<BIBBIQ")
+_FRAME_DEF_HEAD = struct.Struct("<BIBIIIHH")
+_FRAME_REF_FULL = struct.Struct("<BIBIQI")
+_SPAN_SET_HEAD = struct.Struct("<BIBIQH")
+_SPAN_CLEAR_FULL = struct.Struct("<BIBIQ")
+_HOOK_REPLACED_FULL = struct.Struct("<BIBQ")
+_END_FULL = struct.Struct("<BIBQ")
+
+_MUST_DELIVER_RTYPES = (FRAME_DEF, HOOK_REPLACED, END)
 _FRAME_RTYPE_BY_KIND = {CALL: _FRAME_CALL_RTYPE, RETURN: _FRAME_RETURN_RTYPE}
 _KIND_BY_FRAME_RTYPE = {_FRAME_CALL_RTYPE: CALL, _FRAME_RETURN_RTYPE: RETURN}
 
@@ -72,7 +84,7 @@ def _next_seq() -> int:
     """
     global _seq
     seq = _seq
-    _seq = (_seq + 1) % _SEQ_MOD
+    _seq = (seq + 1) & _SEQ_MASK
     return seq
 
 
@@ -82,25 +94,33 @@ def record_type(record_bytes: bytes) -> int:
 
 
 def encode_hello(pid: int, start_ns: int) -> bytes:
-    seq = _next_seq()
-    return (_COMMON.pack(HELLO, seq, 0)
-            + _HELLO_BODY.pack(_WIRE_VERSION, pid & 0xFFFFFFFF,
-                               start_ns & 0xFFFFFFFFFFFFFFFF))
+    return _HELLO_FULL.pack(
+        HELLO, _next_seq(), 0, _WIRE_VERSION,
+        pid & 0xFFFFFFFF, start_ns & 0xFFFFFFFFFFFFFFFF,
+    )
 
 
 def _encode_frame_def(frame_id, func, path, line) -> bytes:
     func_bytes = func.encode("utf-8", "replace")[:_MAX_STR]
     path_bytes = path.encode("utf-8", "replace")[:_MAX_STR]
-    seq = _next_seq()
-    return (_COMMON.pack(FRAME_DEF, seq, 0)
-            + _FRAME_DEF_PREFIX.pack(frame_id, line, 0, len(func_bytes), len(path_bytes))
-            + func_bytes + path_bytes)
+    return (
+        _FRAME_DEF_HEAD.pack(
+            FRAME_DEF, _next_seq(), 0,
+            frame_id, line, 0, len(func_bytes), len(path_bytes),
+        )
+        + func_bytes
+        + path_bytes
+    )
 
 
-def _encode_frame_ref(kind, tid, ts_ns, frame_id) -> bytes:
-    rtype = _FRAME_RTYPE_BY_KIND[kind]
-    seq = _next_seq()
-    return _COMMON.pack(rtype, seq, 0) + _FRAME_REF_BODY.pack(tid, ts_ns, frame_id)
+def _encode_frame_ref(kind, tid, ts_ns, frame_id,
+                      _pack=_FRAME_REF_FULL.pack) -> bytes:
+    rtype = (
+        _FRAME_CALL_RTYPE
+        if kind == CALL
+        else (_FRAME_RETURN_RTYPE if kind == RETURN else _FRAME_RTYPE_BY_KIND[kind])
+    )
+    return _pack(rtype, _next_seq(), 0, tid, ts_ns, frame_id)
 
 
 class _FrameEmitter:
@@ -127,12 +147,12 @@ class _FrameEmitter:
         self._next_id = 0
         self._lock = threading.Lock()
 
-    def emit(self, kind, tid, ts, func, path, line) -> None:
-        key = (func, path, line)
+    def emit_key(self, kind, tid, ts, key: tuple[str, str, int]) -> None:
         with self._lock:
             frame_id = self._frames.get(key)
             if frame_id is None:
                 frame_id = self._next_id
+                func, path, line = key
                 if self._write(
                         _encode_frame_def(frame_id, func, path, line)) is False:
                     # The definition never left, so a reference to it would
@@ -142,6 +162,9 @@ class _FrameEmitter:
                 self._next_id += 1
                 self._frames[key] = frame_id
             self._write(_encode_frame_ref(kind, tid, ts, frame_id))
+
+    def emit(self, kind, tid, ts, func, path, line) -> None:
+        self.emit_key(kind, tid, ts, (func, path, line))
 
     def span(self, tid, ts, name) -> None:
         with self._lock:
@@ -244,7 +267,7 @@ class _DropCountWriter:
         # is at most ~6 + 16 + 2*_MAX_STR bytes), so a successful os.write
         # on a pipe is always atomic here: the return value is never a
         # partial write that would itself desync the reader's byte stream.
-        if record_type(data) in (FRAME_DEF, HOOK_REPLACED, END):
+        if data and data[0] in _MUST_DELIVER_RTYPES:
             return self._write_or_time_out(data)
         try:
             self._os_write(self._fd, data)
@@ -291,21 +314,20 @@ def encode_span(tid, ts_ns, name) -> bytes:
     """Encode the span now active on a thread; `None` means no span."""
     seq = _next_seq()
     if name is None:
-        return (_COMMON.pack(SPAN_CLEAR, seq, 0)
-                + _SPAN_CLEAR_BODY.pack(tid, ts_ns))
+        return _SPAN_CLEAR_FULL.pack(SPAN_CLEAR, seq, 0, tid, ts_ns)
     name_bytes = name.encode("utf-8", "replace")[:_MAX_STR]
-    return (_COMMON.pack(SPAN_SET, seq, 0)
-            + _SPAN_SET_PREFIX.pack(tid, ts_ns, len(name_bytes)) + name_bytes)
+    return (
+        _SPAN_SET_HEAD.pack(SPAN_SET, seq, 0, tid, ts_ns, len(name_bytes))
+        + name_bytes
+    )
 
 
 def encode_hook_replaced(ts_ns) -> bytes:
-    seq = _next_seq()
-    return _COMMON.pack(HOOK_REPLACED, seq, 0) + _HOOK_REPLACED_BODY.pack(ts_ns)
+    return _HOOK_REPLACED_FULL.pack(HOOK_REPLACED, _next_seq(), 0, ts_ns)
 
 
 def encode_end(ts_ns) -> bytes:
-    seq = _next_seq()
-    return _COMMON.pack(END, seq, 0) + _END_BODY.pack(ts_ns)
+    return _END_FULL.pack(END, _next_seq(), 0, ts_ns)
 
 
 class RecordReader:
@@ -357,14 +379,46 @@ class RecordReader:
     def feed(self, data: bytes) -> list[tuple]:
         # One buffer per call and an offset into it: slicing the remainder
         # off after every record would copy the chunk once per record.
-        buf = self._buf + data
+        buf = data if not self._buf else self._buf + data
         size = len(buf)
         pos = 0
         out: list[tuple] = []
-        while size - pos >= _COMMON.size:
-            rtype, seq, _reserved = _COMMON.unpack_from(buf, pos)
-            body = pos + _COMMON.size
-            if rtype == HELLO:
+        out_append = out.append
+        frames = self._frames
+        common_unpack = _COMMON.unpack_from
+        frame_ref_unpack = _FRAME_REF_BODY.unpack_from
+        common_size = _COMMON.size
+        frame_ref_size = _FRAME_REF_BODY.size
+        while size - pos >= common_size:
+            rtype, seq, _reserved = common_unpack(buf, pos)
+            body = pos + common_size
+            if rtype == _FRAME_CALL_RTYPE or rtype == _FRAME_RETURN_RTYPE:
+                end = body + frame_ref_size
+                if size < end:
+                    break
+                tid, ts_ns, frame_id = frame_ref_unpack(buf, body)
+                if seq == self._expected and not self._pending_gap:
+                    self._expected = (seq + 1) & _SEQ_MASK
+                else:
+                    self._note_seq(seq, out, ts_ns)
+                frame = frames.get(frame_id)
+                if frame is None:
+                    # A frame past the _MAX_FRAMES cap, or a corrupt id.
+                    # Never guess a frame, and never clear the map on the
+                    # strength of one bad id. Dropping the record alone
+                    # would leave the caller on top of the stack and name
+                    # it for the unknown frame's calls, so report a gap.
+                    self.lost_records += 1
+                    out_append(("gap", ts_ns))
+                else:
+                    out_append((
+                        "frame",
+                        CALL if rtype == _FRAME_CALL_RTYPE else RETURN,
+                        tid,
+                        ts_ns,
+                        *frame,
+                    ))
+            elif rtype == HELLO:
                 end = body + _HELLO_BODY.size
                 if size < end:
                     break
@@ -373,7 +427,7 @@ class RecordReader:
                 if self._expected is None:
                     # The very first record ever: this HELLO establishes
                     # the baseline itself, not a gap against one.
-                    self._expected = (seq + 1) % _SEQ_MOD
+                    self._expected = (seq + 1) & _SEQ_MASK
                 else:
                     # A HELLO seen after the stream already started --
                     # never happens in production (the child sends exactly
@@ -396,26 +450,8 @@ class RecordReader:
                 # FRAME_DEF carries no ts_ns of its own; a gap revealed here
                 # has an unknown ts until the next timestamped record.
                 self._note_seq(seq, out, None)
-                if frame_id in self._frames or len(self._frames) < _MAX_FRAMES:
-                    self._frames[frame_id] = (func, path, line)
-            elif rtype in (_FRAME_CALL_RTYPE, _FRAME_RETURN_RTYPE):
-                end = body + _FRAME_REF_BODY.size
-                if size < end:
-                    break
-                tid, ts_ns, frame_id = _FRAME_REF_BODY.unpack_from(buf, body)
-                self._note_seq(seq, out, ts_ns)
-                frame = self._frames.get(frame_id)
-                if frame is None:
-                    # A frame past the _MAX_FRAMES cap, or a corrupt id.
-                    # Never guess a frame, and never clear the map on the
-                    # strength of one bad id. Dropping the record alone
-                    # would leave the caller on top of the stack and name
-                    # it for the unknown frame's calls, so report a gap.
-                    self.lost_records += 1
-                    out.append(("gap", ts_ns))
-                else:
-                    kind = _KIND_BY_FRAME_RTYPE[rtype]
-                    out.append(("frame", kind, tid, ts_ns, *frame))
+                if frame_id in frames or len(frames) < _MAX_FRAMES:
+                    frames[frame_id] = (func, path, line)
             elif rtype == SPAN_SET:
                 name_at = body + _SPAN_SET_PREFIX.size
                 if size < name_at:
@@ -428,14 +464,14 @@ class RecordReader:
                     break
                 name = buf[name_at:end].decode("utf-8", "replace")
                 self._note_seq(seq, out, ts_ns)
-                out.append(("span", tid, ts_ns, name))
+                out_append(("span", tid, ts_ns, name))
             elif rtype == SPAN_CLEAR:
                 end = body + _SPAN_CLEAR_BODY.size
                 if size < end:
                     break
                 tid, ts_ns = _SPAN_CLEAR_BODY.unpack_from(buf, body)
                 self._note_seq(seq, out, ts_ns)
-                out.append(("span", tid, ts_ns, None))
+                out_append(("span", tid, ts_ns, None))
             elif rtype == HOOK_REPLACED:
                 end = body + _HOOK_REPLACED_BODY.size
                 if size < end:
@@ -446,7 +482,7 @@ class RecordReader:
                 # treat it like lost records and forget what came before.
                 self.hook_replacements += 1
                 self.lost_records += 1
-                out.append(("gap", ts_ns))
+                out_append(("gap", ts_ns))
             elif rtype == END:
                 end = body + _END_BODY.size
                 if size < end:
@@ -457,7 +493,7 @@ class RecordReader:
             else:
                 return self._corrupt(out)  # unknown rtype
             pos = end
-        self._buf = buf[pos:]
+        self._buf = b"" if pos == size else buf[pos:]
         return out
 
     def _corrupt(self, out: list) -> list:
@@ -707,17 +743,26 @@ class ProfileReader:
 
 _EXCLUDED_PARTS = ("site-packages", "dist-packages")
 _SELF_DIR = os.path.dirname(os.path.realpath(__file__))
+_SELF_DIR_PREFIX = _SELF_DIR + os.sep
 
 
 class _ProjectClassifier:
     """Cache project membership and static record fields for profile events."""
 
-    def __init__(self, project_root: str):
+    def __init__(self, project_root: str,
+                 max_cache_entries: int = _MAX_CLASSIFIER_CACHE):
         self.root = os.path.realpath(project_root)
         self.root_prefix = (self.root if self.root.endswith(os.sep)
                             else self.root + os.sep)
+        self._max_cache_entries = max_cache_entries
         self._path_cache: dict[str, bool] = {}
-        self._code_cache: dict[object, tuple[str, str, int] | None] = {}
+        # Keyed by id(code) -> (code, metadata): Python's CodeType.__eq__
+        # ignores co_filename and co_firstlineno, so identical lambdas or
+        # helpers in site-packages and project files compare equal as dict
+        # keys. Holding `code` in the bounded value prevents id() reuse.
+        self._code_cache: dict[
+            int, tuple[object, tuple[str, str, int] | None]
+        ] = {}
 
     def includes(self, path: str) -> bool:
         cached = self._path_cache.get(path)
@@ -728,13 +773,15 @@ class _ProjectClassifier:
         # source file; resolved as a path they would land under the cwd.
         included = (not path.startswith("<")
                     and real.startswith(self.root_prefix))
-        if included and real.startswith(_SELF_DIR + os.sep):
+        if included and real.startswith(_SELF_DIR_PREFIX):
             included = False
         if included:
             relative = real[len(self.root_prefix):]
             included = not any(
                 part in _EXCLUDED_PARTS for part in relative.split(os.sep)
             )
+        if len(self._path_cache) >= self._max_cache_entries:
+            self._path_cache.pop(next(iter(self._path_cache)))
         self._path_cache[path] = included
         return included
 
@@ -746,15 +793,17 @@ class _ProjectClassifier:
         the utf-8 encode + `_MAX_STR` truncation (in `_encode_frame_def`)
         runs at most once per unique frame, the first time it is seen.
         """
-        try:
-            return self._code_cache[code]
-        except KeyError:
-            pass
+        code_id = id(code)
+        entry = self._code_cache.get(code_id)
+        if entry is not None and entry[0] is code:
+            return entry[1]
+        if len(self._code_cache) >= self._max_cache_entries:
+            self._code_cache.pop(next(iter(self._code_cache)))
         if not self.includes(code.co_filename):
-            self._code_cache[code] = None
+            self._code_cache[code_id] = (code, None)
             return None
         metadata = (code.co_name, code.co_filename, code.co_firstlineno)
-        self._code_cache[code] = metadata
+        self._code_cache[code_id] = (code, metadata)
         return metadata
 
 
@@ -842,6 +891,10 @@ def install(write_fd: int, project_root: str,
                               still_ours=still_ours, on_closed=stop_profiling)
     emitter = _FrameEmitter(writer.write)
     _current_emitter = emitter
+    metadata_for = classifier.metadata
+    emit_key = emitter.emit_key
+    monotonic_ns = time.monotonic_ns
+    get_native_id = threading.get_native_id
 
     def hook(frame, event, arg):
         if event == "call":
@@ -857,24 +910,24 @@ def install(write_fd: int, project_root: str,
             kind = RETURN
         else:
             return
-        metadata = classifier.metadata(frame.f_code)
+        metadata = metadata_for(frame.f_code)
         if metadata is None:
             return
-        tid = getattr(local, "tid", None)
-        if tid is None:
-            tid = local.tid = threading.get_native_id()
-        func, path, line = metadata
-        ts_ns = time.monotonic_ns()
+        try:
+            tid = local.tid
+        except AttributeError:
+            tid = local.tid = get_native_id()
+        ts_ns = monotonic_ns()
         # threading.setprofile fires this hook on every target thread; the
         # seq assignment and the write(s) that carry it must stay ordered
         # together, or the reader sees seqs out of order and manufactures
-        # false gaps (see _next_seq's docstring). emit() may issue two
+        # false gaps (see _next_seq's docstring). emit_key() may issue two
         # writes (a first-sight FRAME_DEF, then the CALL/RETURN) that must
         # land back-to-back -- and a span report on another thread must
         # not interleave with either. `emitter`'s own
-        # lock (held inside `emit`) covers both concerns; there is no
+        # lock (held inside `emit_key`) covers both concerns; there is no
         # separate lock here to take.
-        emitter.emit(kind, tid, ts_ns, func, path, line)
+        emit_key(kind, tid, ts_ns, metadata)
 
     def _disable_in_forked_child() -> None:
         # A target that forks without exec (e.g. multiprocessing/DataLoader

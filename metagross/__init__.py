@@ -762,6 +762,13 @@ def run_live(cfg: Config) -> int:
         _stop_dashboard(dashboard)
 
 
+def _counter_total(table, index: int) -> int:
+    key = ct.c_int(index)
+    if hasattr(table, "sum"):
+        return int(table.sum(key).value)
+    return int(table[key].value)
+
+
 def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
            stop_requests=None) -> int:
     """Attach probes, run the target, and return its exit status.
@@ -966,7 +973,7 @@ def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
                     render_broken = True
 
         def _on_ring_event(_ctx, data, size):
-            joiner.on_gpu_event(_bpf.decode_event(ct.string_at(data, size)))
+            joiner.on_gpu_event(_bpf.decode_ring_event(data, size))
 
         b["events"].open_ring_buffer(_on_ring_event)
         # Pre-barrier: dup profile_r into a private fd the reader thread owns.
@@ -1099,8 +1106,9 @@ def _trace(cfg, creds, uid, gid, dashboard_port, dashboard_token,
         _emit_all(joiner.flush(time.monotonic_ns(), force=True))
 
         # 9. Report loss counters as warnings and detach probes.
-        lost = b["counters"][ct.c_int(0)].value
-        dropped = b["counters"][ct.c_int(1)].value
+        counters = b["counters"]
+        lost = _counter_total(counters, 0)
+        dropped = _counter_total(counters, 1)
         lost_profile = profile_reader.lost_records()
         if lost:
             print(f"metagross: lost {lost} events (ring buffer or call table "

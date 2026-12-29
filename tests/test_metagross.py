@@ -5044,5 +5044,163 @@ class TorchSmokeTest(unittest.TestCase):
         self.assertIn("forward_step", {r["function"] for r in launches})
 
 
+class HotPathOptimizationTest(unittest.TestCase):
+    def test_bpf_uses_bounded_lru_inflight_and_percpu_counters(self):
+        src = _bpf.build_source(4242)
+        self.assertIn(
+            'BPF_TABLE("lru_hash", u32, struct inflight_t, inflight, 4096);',
+            src,
+        )
+        self.assertIn("BPF_PERCPU_ARRAY(counters, u64, 2);", src)
+        self.assertNotIn("__sync_fetch_and_add", src)
+
+        fake = _FakeCounters()
+        fake.values[0] = 5
+        fake.values[1] = 2
+        self.assertEqual(metagross._counter_total(fake, 0), 5)
+        self.assertEqual(metagross._counter_total(fake, 1), 2)
+
+        class _PerCpuStub:
+            def sum(self, key):
+                return ctypes.c_uint64(11 if key.value == 0 else 4)
+
+        percpu = _PerCpuStub()
+        self.assertEqual(metagross._counter_total(percpu, 0), 11)
+        self.assertEqual(metagross._counter_total(percpu, 1), 4)
+
+    def test_decode_ring_event_zero_staging_address_and_bytes_fallback(self):
+        plain = _bpf.PlainEvent(
+            ts=123, dur=456, tid=77, api_id=3, ret=0, unread=0, out=0xDEAD
+        )
+        plain.args[1] = 4096
+        plain_buf = ctypes.create_string_buffer(
+            bytes(plain), ctypes.sizeof(_bpf.PlainEvent)
+        )
+        decoded_plain = _bpf.decode_ring_event(
+            ctypes.addressof(plain_buf), ctypes.sizeof(_bpf.PlainEvent)
+        )
+        self.assertIsInstance(decoded_plain, _bpf.PlainEvent)
+        self.assertEqual(
+            (decoded_plain.ts, decoded_plain.dur, decoded_plain.tid,
+             decoded_plain.api_id, decoded_plain.args[1], decoded_plain.out),
+            (123, 456, 77, 3, 4096, 0xDEAD),
+        )
+        self.assertEqual(decoded_plain.name, b"")
+
+        named = _bpf.RawEvent(
+            ts=789, dur=10, tid=88, api_id=18, ret=0, out=0xBEEF,
+            name=b"fused_attention_kernel",
+        )
+        named_buf = ctypes.create_string_buffer(
+            bytes(named), ctypes.sizeof(_bpf.RawEvent)
+        )
+        decoded_named = _bpf.decode_ring_event(
+            ctypes.addressof(named_buf), ctypes.sizeof(_bpf.RawEvent)
+        )
+        self.assertIsInstance(decoded_named, _bpf.RawEvent)
+        self.assertEqual(decoded_named.name, b"fused_attention_kernel")
+        self.assertEqual(decoded_named.out, 0xBEEF)
+
+        # Bytes input fallback (used by _FakeBPF in EventLoopTest).
+        raw_bytes = bytes(plain)
+        from_bytes = _bpf.decode_ring_event(raw_bytes, len(raw_bytes))
+        self.assertEqual((from_bytes.ts, from_bytes.out), (123, 0xDEAD))
+
+    def test_frame_timeline_interns_frames_and_orders_equal_timestamps(self):
+        tl = _events.FrameTimeline()
+        tl.on_record(0, 9, 10, "step", "/proj/train.py", 12)
+        first = tl.attribute(9, 15)
+        tl.on_record(1, 9, 20, "step", "/proj/train.py", 12)
+        tl.on_record(0, 9, 30, "step", "/proj/train.py", 12)
+        second = tl.attribute(9, 35)
+        self.assertIsNotNone(first)
+        self.assertIs(first, second)
+        self.assertFalse(hasattr(first, "__dict__"))
+
+        # Equal (ts_ns, kind) inserted out of order must sort cleanly via FrameInfo.
+        tl.on_record(0, 9, 50, "zeta", "/proj/z.py", 2)
+        tl.on_record(0, 9, 50, "alpha", "/proj/a.py", 1)
+        self.assertEqual(
+            tl.attribute(9, 55),
+            _events.FrameInfo("zeta", "/proj/z.py", 2),
+        )
+
+    def test_project_classifier_bounds_path_and_code_caches(self):
+        with tempfile.TemporaryDirectory() as root:
+            classifier = _profile._ProjectClassifier(root, max_cache_entries=8)
+            codes = []
+            for idx in range(25):
+                src_path = os.path.join(root, f"mod_{idx}.py")
+                code = compile("def f():\n    return 1\n", src_path, "exec")
+                codes.append((src_path, code))
+                self.assertEqual(
+                    classifier.metadata(code),
+                    ("<module>", src_path, 1),
+                )
+            self.assertLessEqual(len(classifier._path_cache), 8)
+            self.assertLessEqual(len(classifier._code_cache), 8)
+            # Identical bytecode in site-packages vs project files must not
+            # collide in _code_cache (CodeType.__eq__ ignores co_filename).
+            excluded_path = os.path.join(root, "site-packages", "ext.py")
+            project_path = os.path.join(root, "app.py")
+            excluded_code = compile("x = 1\n", excluded_path, "exec")
+            project_code = compile("x = 1\n", project_path, "exec")
+            self.assertEqual(excluded_code, project_code)
+            self.assertIsNone(classifier.metadata(excluded_code))
+            self.assertEqual(
+                classifier.metadata(project_code),
+                ("<module>", project_path, 1),
+            )
+
+    def test_printable_ascii_fast_path_matches_unicode_category_filter(self):
+        import unicodedata
+
+        def reference_printable(text: str) -> str:
+            return "".join(
+                "?" if unicodedata.category(ch).startswith("C") else ch
+                for ch in text
+            )
+
+        samples = [
+            "10:15:42.12 forward  model.py:42  LaunchKernel  0  12.4us  grid=1,1,1",
+            "",
+            "bad\x00name\twith\nansi\x1b[31mred\x7f",
+            "unicode_kernel_αβγ_日本語_\u00a0_nbsp",
+            "bidi_\u202e_bom_\ufeff_nel_\u0085",
+            "".join(chr(c) for c in range(128)),
+        ]
+        for sample in samples:
+            self.assertEqual(_events.printable(sample), reference_printable(sample))
+        clean_ascii = samples[0]
+        self.assertIs(_events.printable(clean_ascii), clean_ascii)
+
+    def test_emit_key_wire_roundtrip(self):
+        chunks = []
+        emitter = _profile._FrameEmitter(chunks.append)
+        chunks.insert(0, _profile.encode_hello(1234, 999))
+        # Reset sequence continuity cleanly with a fresh sequence stream.
+        chunks.clear()
+        chunks.append(_profile.encode_hello(1234, 100))
+        emitter.emit_key(_profile.CALL, 7, 110, ("run", "/p/a.py", 10))
+        emitter.span(7, 115, "forward")
+        emitter.span(7, 118, None)
+        emitter.emit_key(_profile.RETURN, 7, 120, ("run", "/p/a.py", 10))
+        emitter.end(130)
+
+        reader = _profile.RecordReader()
+        decoded = reader.feed(b"".join(chunks)) + reader.end_of_stream()
+        self.assertEqual(reader.lost_records, 0)
+        self.assertFalse(reader.ended_early)
+        self.assertEqual(
+            decoded,
+            [
+                ("frame", _profile.CALL, 7, 110, "run", "/p/a.py", 10),
+                ("span", 7, 115, "forward"),
+                ("span", 7, 118, None),
+                ("frame", _profile.RETURN, 7, 120, "run", "/p/a.py", 10),
+            ],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

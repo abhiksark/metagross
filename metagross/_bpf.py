@@ -239,13 +239,13 @@ struct name_event_t {
     char name[NAME_MAX_LEN];
 };
 
-BPF_HASH(inflight, u32, struct inflight_t);
+BPF_TABLE("lru_hash", u32, struct inflight_t, inflight, 4096);
 BPF_RINGBUF_OUTPUT(events, 1024);
-BPF_ARRAY(counters, u64, 2);
+BPF_PERCPU_ARRAY(counters, u64, 2);
 
 static __always_inline void bump(int idx) {
     u64 *v = counters.lookup(&idx);
-    if (v) __sync_fetch_and_add(v, 1);
+    if (v) *v += 1;
 }
 """
 
@@ -400,9 +400,34 @@ class PlainEvent(ct.Structure):
     name = b""
 
 
+_PLAIN_SIZE = ct.sizeof(PlainEvent)
+_RAW_SIZE = ct.sizeof(RawEvent)
+_PLAIN_BUF = ct.c_char * _PLAIN_SIZE
+_RAW_BUF = ct.c_char * _RAW_SIZE
+
+
 def decode_event(data: bytes) -> RawEvent | PlainEvent:
     """Decode either record the probes send; most carry no name field."""
-    if len(data) <= ct.sizeof(PlainEvent):
-        return PlainEvent.from_buffer_copy(
-            data.ljust(ct.sizeof(PlainEvent), b"\0"))
-    return RawEvent.from_buffer_copy(data.ljust(ct.sizeof(RawEvent), b"\0"))
+    n = len(data)
+    if n == _PLAIN_SIZE:
+        return PlainEvent.from_buffer_copy(data)
+    if n < _PLAIN_SIZE:
+        return PlainEvent.from_buffer_copy(data.ljust(_PLAIN_SIZE, b"\0"))
+    if n >= _RAW_SIZE:
+        return RawEvent.from_buffer_copy(data)
+    return RawEvent.from_buffer_copy(data.ljust(_RAW_SIZE, b"\0"))
+
+
+def decode_ring_event(data, size: int) -> RawEvent | PlainEvent:
+    """Decode a ring-buffer callback `(data, size)` pair without staging bytes."""
+    if isinstance(data, int):
+        if not data or size <= 0:
+            return PlainEvent()
+        if size == _PLAIN_SIZE:
+            return PlainEvent.from_buffer_copy(_PLAIN_BUF.from_address(data))
+        if size == _RAW_SIZE:
+            return RawEvent.from_buffer_copy(_RAW_BUF.from_address(data))
+        return decode_event(ct.string_at(data, size))
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return decode_event(data if len(data) == size else data[:size])
+    return decode_event(ct.string_at(data, size))

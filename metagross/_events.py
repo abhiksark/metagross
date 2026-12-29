@@ -56,7 +56,10 @@ class AllocTracker:
         return size
 
 
-@dataclasses.dataclass(frozen=True)
+_MAX_INTERNED_FRAMES = 1 << 16
+
+
+@dataclasses.dataclass(frozen=True, slots=True, order=True)
 class FrameInfo:
     function: str
     file: str
@@ -82,6 +85,7 @@ class FrameTimeline:
     def __init__(self):
         self._logs: dict[int, list[tuple]] = {}
         self._states: dict[int, _ReplayState] = {}
+        self._frames: dict[tuple[str, str, int], FrameInfo] = {}
         self._horizon = 0  # no query below this instant can be answered
         # Queries refused because the history for that instant is gone. The
         # thread may well have been inside a project function.
@@ -89,18 +93,27 @@ class FrameTimeline:
 
     @staticmethod
     def _apply(stack: list[FrameInfo], record: tuple) -> None:
-        _, kind, func, path, line = record
+        _, kind, frame = record
         if kind == 0:
-            stack.append(FrameInfo(func, path, line))
-        elif stack and stack[-1] == FrameInfo(func, path, line):
+            stack.append(frame)
+        elif stack and (stack[-1] is frame or stack[-1] == frame):
             stack.pop()
         # A return that does not match the top is spurious or reordered;
         # leave the stack unchanged rather than unwinding a live frame.
 
     def on_record(self, kind, tid, ts_ns, func, path, line) -> None:
-        record = (ts_ns, kind, func, path, line)
-        log = self._logs.setdefault(tid, [])
-        if log and record < log[-1]:
+        key = (func, path, line)
+        frame = self._frames.get(key)
+        if frame is None:
+            if len(self._frames) >= _MAX_INTERNED_FRAMES:
+                self._frames.pop(next(iter(self._frames)))
+            frame = FrameInfo(func, path, line)
+            self._frames[key] = frame
+        record = (ts_ns, kind, frame)
+        log = self._logs.get(tid)
+        if log is None:
+            self._logs[tid] = [record]
+        elif log and record < log[-1]:
             bisect.insort_right(log, record)
         else:
             log.append(record)
@@ -117,7 +130,9 @@ class FrameTimeline:
         log = self._logs.get(tid)
         if not log:
             return None
-        state = self._states.setdefault(tid, _ReplayState())
+        state = self._states.get(tid)
+        if state is None:
+            state = self._states[tid] = _ReplayState()
         if ts_ns < state.last_ts_ns:
             # GPU delivery can rarely exceed the hold window. Answer an older
             # query independently rather than rewinding the monotonic cursor.
@@ -127,11 +142,22 @@ class FrameTimeline:
                 self._apply(stack, record)
             return stack[-1] if stack else None
 
-        while state.index < len(log) and log[state.index][0] <= ts_ns:
-            self._apply(state.stack, log[state.index])
-            state.index += 1
+        stack = state.stack
+        idx = state.index
+        n = len(log)
+        while idx < n:
+            record = log[idx]
+            if record[0] > ts_ns:
+                break
+            _, kind, frame = record
+            if kind == 0:
+                stack.append(frame)
+            elif stack and (stack[-1] is frame or stack[-1] == frame):
+                stack.pop()
+            idx += 1
+        state.index = idx
         state.last_ts_ns = ts_ns
-        return state.stack[-1] if state.stack else None
+        return stack[-1] if stack else None
 
     def on_gap(self, ts_ns: int) -> None:
         # Drop ALL pre-gap records, including still-open CALLs -- not just
@@ -642,6 +668,8 @@ def shell_quote_details(details: dict) -> str:
 
 def printable(text: str) -> str:
     """Replace control characters; names and paths come from the target."""
+    if text.isascii() and text.isprintable():
+        return text
     return "".join(
         "?" if unicodedata.category(character).startswith("C") else character
         for character in text)

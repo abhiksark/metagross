@@ -83,6 +83,11 @@ User-visible changes to Metagross. Versions follow `metagross.__version__`.
 - Fix: the tracer's summary keeps separate totals for at most 4,096 span
   names instead of growing with every new name. Calls in later spans are
   counted together as `<other>` in `top_spans`.
+- Fix: a small project function or lambda whose bytecode matches one in
+  `site-packages` is no longer skipped or misattributed to the wrong file.
+- Faster profile encoding, timeline attribution, ring-buffer decoding, and
+  table rendering, with bounded in-flight BPF call tracking and per-CPU
+  loss counters.
 
 ## 0.1.1 (2026-10-02)
 
