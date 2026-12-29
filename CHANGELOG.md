@@ -2,6 +2,8 @@
 
 User-visible changes to Metagross. Versions follow `metagross.__version__`.
 
+## Unreleased
+
 ## 0.2.0 (2026-12-29)
 
 - Python 3.14 is tested. The unit suite now also passes inside a container
