@@ -2076,6 +2076,18 @@ async function paste(text, blocked = false) {
         self.assertEqual(timeline["omitted"], 1)
         self.assertIsNone(timeline["origin_timestamp"])
 
+    def test_timeline_omits_timestamp_outside_the_date_range(self):
+        # Valid ISO 8601, but the UTC instant is before year 1 or after 9999.
+        model = _viewer.TraceModel()
+        for timestamp in ("0001-01-01T00:00:00+23:59",
+                          "9999-12-31T23:59:59-23:59"):
+            model.observe(_viewer.parse_event(_record(timestamp=timestamp)))
+
+        timeline = _web._timeline_payload(model)
+
+        self.assertEqual(timeline["events"], [])
+        self.assertEqual(timeline["omitted"], 2)
+
     def test_http_server_serves_assets_api_and_security_headers(self):
         class FixedState:
             @staticmethod
